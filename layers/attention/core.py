@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .utilities import RecurrentGDRule
+from .utilities import ChunkedGDRule, RecurrentGDRule
 from ..misc.rmsnorm import RMSNormGated, RMSNorm
 from .rope import apply_rotary_pos_emb
 
@@ -97,7 +97,10 @@ class GatedDeltaNet(nn.Module):
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         beta = torch.sigmoid(b)
 
-        core_out, new_rec_state = RecurrentGDRule(q, k, v, g, beta, state=rec_state)
+        if S <= 1:
+            core_out, new_rec_state = RecurrentGDRule(q, k, v, g, beta, state=rec_state)
+        else:
+            core_out, new_rec_state = ChunkedGDRule(q, k, v, g, beta, state=rec_state)
         if cache is not None and layer_idx is not None:
             cache.update_linear_state(layer_idx, new_conv_state, new_rec_state)
 
