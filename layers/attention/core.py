@@ -1,4 +1,4 @@
-# GatedDeltaNet
+# GatedDeltaNet and GatedGQA
 import torch # type: ignore
 import torch.nn as nn # type: ignore
 import torch.nn.functional as F # type: ignore
@@ -7,7 +7,8 @@ import json
 from pathlib import Path
 
 from .utilities import RecurrentGDRule
-from ..misc.rmsnorm import RMSNormGated
+from ..misc.rmsnorm import RMSNormGated, RMSNorm
+from .rope import apply_rotary_pos_emb
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 CONFIG_PATH = PROJECT_ROOT / "qwen35-config.json"
@@ -84,3 +85,75 @@ class GatedDeltaNet(nn.Module):
         core_out = self.norm(core_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
         core_out = core_out.reshape(B, S, self.value_dim)
         return self.out_proj(core_out)
+
+class GatedGQA(nn.Module):
+    def __init__(self, config: dict=text_config):
+        super().__init__()
+        self.hidden_size = config["hidden_size"]
+        self.num_heads = config["num_attention_heads"]
+        self.num_kv_heads = config["num_key_value_heads"]
+        # Always read head_dim directly (256 in Qwen3.5) — NOT hidden_size // num_heads
+        self.head_dim = config["head_dim"]
+        self.scaling = self.head_dim ** -0.5
+
+        bias = config.get("attention_bias", False)
+
+        # Double-width q_proj: outputs [q_0, gate_0, q_1, gate_1, ...]
+        self.q_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim * 2, bias=bias)
+        self.k_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
+        self.v_proj = nn.Linear(self.hidden_size, self.num_kv_heads * self.head_dim, bias=bias)
+        self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=bias)
+
+        # Zero-centered RMSNorm (1 + weight), shared across all heads of q / k
+        self.q_norm = RMSNorm(self.head_dim, eps=config["rms_norm_eps"])
+        self.k_norm = RMSNorm(self.head_dim, eps=config["rms_norm_eps"])
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        B, S, _ = hidden_states.shape
+        cos, sin = position_embeddings
+        q_and_gate = self.q_proj(hidden_states).view(B, S, self.num_heads, self.head_dim * 2)
+        q, gate = torch.chunk(q_and_gate, 2, dim=-1)
+        gate = gate.reshape(B, S, self.num_heads * self.head_dim)
+        k = self.k_proj(hidden_states).view(B, S, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(hidden_states).view(B, S, self.num_kv_heads, self.head_dim)
+        q = self.q_norm(q).transpose(1, 2)
+        k = self.k_norm(k).transpose(1, 2)
+        v = v.transpose(1, 2)
+        q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
+
+        if attention_mask is None:
+            sdpa_mask = None
+            is_causal = True
+        elif attention_mask.ndim == 2:
+            key_valid = attention_mask.to(device=q.device, dtype=torch.bool)[:, None, None, :]
+            causal = torch.ones((S, S), device=q.device, dtype=torch.bool).tril()
+            sdpa_mask = causal[None, None, :, :] & key_valid
+            # Prevent NaN in softmax for any all-masked query rows (e.g. left-padding)
+            diag = torch.eye(S, device=q.device, dtype=torch.bool)[None, None, :, :]
+            sdpa_mask = sdpa_mask | (~sdpa_mask.any(dim=-1, keepdim=True) & diag)
+            is_causal = False
+        elif attention_mask.ndim == 4:
+            sdpa_mask = attention_mask.to(device=q.device)
+            is_causal = False
+        else:
+            raise ValueError(
+                f"Expected attention_mask to be None, 2D (B, S), or 4D (B, 1, S, S), got {tuple(attention_mask.shape)}."
+            )
+
+        attn_out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=sdpa_mask,
+            is_causal=is_causal,
+            scale=self.scaling,
+            enable_gqa=(self.num_heads != self.num_kv_heads),
+        )
+        attn_out = attn_out.transpose(1, 2).contiguous().reshape(B, S, self.num_heads * self.head_dim)
+        attn_out = attn_out * torch.sigmoid(gate)
+        return self.o_proj(attn_out)
