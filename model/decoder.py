@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -7,7 +8,7 @@ import torch.nn as nn # type: ignore
 
 from layers.activation import SwiGLUMLP
 from layers.attention import GatedDeltaNet, GatedGQA
-from layers.misc import RMSNorm
+from layers.misc import CayleyUnitaryAdapter, RMSNorm
 
 PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "qwen35-config.json"
@@ -40,7 +41,12 @@ def _build_full_attention_mask(
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, layer_type: str, config: dict = text_config):
+    def __init__(
+        self,
+        layer_type: str,
+        config: dict = text_config,
+        mlp_cua: nn.Module | None = None,
+    ):
         super().__init__()
         self.layer_type = layer_type
         self.input_layernorm = RMSNorm(config["hidden_size"], eps=config["rms_norm_eps"])
@@ -53,6 +59,7 @@ class DecoderLayer(nn.Module):
             raise ValueError(f"Unsupported layer_type: {layer_type!r}")
 
         self.post_attention_layernorm = RMSNorm(config["hidden_size"], eps=config["rms_norm_eps"])
+        self.mlp_cua: nn.Module | None = mlp_cua
         self.mlp = SwiGLUMLP(config["hidden_size"], config["intermediate_size"])
 
     def forward(
@@ -88,6 +95,8 @@ class DecoderLayer(nn.Module):
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        if self.mlp_cua is not None:
+            hidden_states = self.mlp_cua(hidden_states)
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
         return hidden_states
@@ -96,10 +105,56 @@ class DecoderLayer(nn.Module):
 class DecoderStack(nn.Module):
     """Flat ModuleList matching HF `layers.0..23` (default: 6 x [3x GatedDeltaNet + 1x GatedGQA])."""
 
-    def __init__(self, config: dict = text_config, layer_types: list[str] | None = None):
+    def __init__(
+        self,
+        config: dict = text_config,
+        layer_types: list[str] | None = None,
+        cua_layers: Sequence[int] | None = None,
+        cua_kwargs: dict | None = None,
+    ):
         super().__init__()
         types = list(config["layer_types"]) if layer_types is None else list(layer_types)
-        self.layers = nn.ModuleList([DecoderLayer(lt, config) for lt in types])
+        num_layers = len(types)
+
+        cua_layer_set: set[int] = set()
+        if cua_layers is not None:
+            for idx in cua_layers:
+                if not (0 <= idx < num_layers):
+                    raise ValueError(
+                        f"cua_layers index {idx} out of range for {num_layers} layers."
+                    )
+                cua_layer_set.add(idx)
+
+        extra = dict(cua_kwargs or {})
+        self.layers = nn.ModuleList([
+            DecoderLayer(
+                lt,
+                config,
+                mlp_cua=(
+                    CayleyUnitaryAdapter(hidden_size=config["hidden_size"], **extra)
+                    if idx in cua_layer_set
+                    else None
+                ),
+            )
+            for idx, lt in enumerate(types)
+        ])
+
+    def cua_modules(self) -> list[tuple[int, CayleyUnitaryAdapter]]:
+        """Return ``[(layer_idx, adapter), ...]`` for all in-block CUA adapters."""
+        return [
+            (idx, layer.mlp_cua)
+            for idx, layer in enumerate(self.layers)
+            if layer.mlp_cua is not None
+        ]
+
+    def set_quantum_mode(self, enabled: bool, **kwargs: Any) -> None:
+        """Toggle ``use_quantum`` (and optional SamplerV2 kwargs) on all in-block CUAs."""
+        for _, cua in self.cua_modules():
+            cua.use_quantum = enabled
+            for k, v in kwargs.items():
+                if not hasattr(cua, k):
+                    raise AttributeError(f"CayleyUnitaryAdapter has no attribute {k!r}.")
+                setattr(cua, k, v)
 
     def forward(
         self,

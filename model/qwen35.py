@@ -1,5 +1,7 @@
 import json
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from huggingface_hub import snapshot_download # type: ignore
 from safetensors import safe_open # type: ignore
@@ -7,7 +9,7 @@ import torch # type: ignore
 import torch.nn as nn # type: ignore
 
 from layers.attention import RoPE
-from layers.misc import RMSNorm, TokenEmbedding
+from layers.misc import CayleyUnitaryAdapter, RMSNorm, TokenEmbedding
 from .cache import HybridCache
 from .decoder import DecoderStack
 
@@ -15,6 +17,9 @@ PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "qwen35-config.json"
 config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 text_config = config["text_config"]
+
+# 4 late full_attention layers (right after post_attention_layernorm, before SwiGLUMLP)
+DEFAULT_CUA_LAYERS: tuple[int, ...] = (11, 15, 19, 23)
 
 
 def get_default_device() -> torch.device:
@@ -42,15 +47,18 @@ def _extract_last_token(
 
 
 class QQwen3_5(nn.Module):
-    """Text-only Qwen3.5 backbone:
+    """Text-only Qwen3.5 backbone with in-block Cayley Unitary Adapters (CUAs):
 
-    embed_tokens -> [24 layers] -> final rms_norm -> last token -> quantum_cua -> lm_head
+    embed_tokens -> [24 layers, with CUAs before SwiGLUMLP at cua_layers]
+                 -> final rms_norm -> last token -> quantum_cua (optional) -> lm_head
     """
 
     def __init__(
         self,
         config: dict = text_config,
         model_name: str = "Qwen/Qwen3.5-2B-Base",
+        cua_layers: Sequence[int] | None = DEFAULT_CUA_LAYERS,
+        cua_kwargs: dict | None = None,
         quantum_cua: nn.Module | None = None,
     ):
         super().__init__()
@@ -64,7 +72,11 @@ class QQwen3_5(nn.Module):
             rope_theta=rope_params["rope_theta"],
             partial_rotary_factor=rope_params["partial_rotary_factor"],
         )
-        self.decoder = DecoderStack(config=config)
+        self.decoder = DecoderStack(
+            config=config,
+            cua_layers=cua_layers,
+            cua_kwargs=cua_kwargs,
+        )
         self.norm = RMSNorm(config["hidden_size"], eps=config["rms_norm_eps"])
         self.quantum_cua: nn.Module = quantum_cua if quantum_cua is not None else nn.Identity()
         self.lm_head = nn.Linear(config["hidden_size"], config["vocab_size"], bias=False)
@@ -79,6 +91,33 @@ class QQwen3_5(nn.Module):
     @property
     def device(self) -> torch.device:
         return self.embed_tokens.embedding.weight.device
+
+    def cua_parameters(self) -> list[nn.Parameter]:
+        """Return trainable parameters belonging to all in-block and optional head CUAs."""
+        params: list[nn.Parameter] = []
+        for _, cua in self.decoder.cua_modules():
+            params.extend(cua.parameters())
+        params.extend(self.quantum_cua.parameters())
+        return params
+
+    def freeze_backbone(self) -> int:
+        """Freeze all Qwen3.5 weights and leave only CUA adapter parameters trainable."""
+        for p in self.parameters():
+            p.requires_grad = False
+        cua_params = self.cua_parameters()
+        for p in cua_params:
+            p.requires_grad = True
+        return sum(p.numel() for p in cua_params)
+
+    def set_quantum_mode(self, enabled: bool, **kwargs: Any) -> None:
+        """Toggle ``use_quantum`` (and optional SamplerV2 kwargs) across all CUAs."""
+        self.decoder.set_quantum_mode(enabled, **kwargs)
+        if isinstance(self.quantum_cua, CayleyUnitaryAdapter):
+            self.quantum_cua.use_quantum = enabled
+            for k, v in kwargs.items():
+                if not hasattr(self.quantum_cua, k):
+                    raise AttributeError(f"CayleyUnitaryAdapter has no attribute {k!r}.")
+                setattr(self.quantum_cua, k, v)
 
     def forward(
         self,
@@ -203,7 +242,10 @@ class QQwen3_5(nn.Module):
             self.lm_head.weight = self.embed_tokens.embedding.weight
             missing = [k for k in missing if k != "lm_head.weight"]
 
-        missing = [k for k in missing if not k.startswith("quantum_cua.")]
+        missing = [
+            k for k in missing
+            if not (k.startswith("quantum_cua.") or ".mlp_cua." in k)
+        ]
         if missing or unexpected:
             raise RuntimeError(
                 f"Weight loading mismatch: missing={missing}, unexpected={unexpected}"
@@ -219,12 +261,20 @@ class QQwen3_5(nn.Module):
         cls,
         model_name: str = "Qwen/Qwen3.5-2B-Base",
         config: dict = text_config,
+        cua_layers: Sequence[int] | None = DEFAULT_CUA_LAYERS,
+        cua_kwargs: dict | None = None,
         quantum_cua: nn.Module | None = None,
         local_files_only: bool = True,
         device: str | torch.device | None = None,
     ) -> "QQwen3_5":
         target_device = get_default_device() if device is None else torch.device(device)
-        model = cls(config=config, model_name=model_name, quantum_cua=quantum_cua)
+        model = cls(
+            config=config,
+            model_name=model_name,
+            cua_layers=cua_layers,
+            cua_kwargs=cua_kwargs,
+            quantum_cua=quantum_cua,
+        )
         model.load_pretrained_weights(
             model_name,
             local_files_only=local_files_only,

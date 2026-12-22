@@ -35,6 +35,7 @@ class CayleyUnitaryAdapter(nn.Module):
         sampler: Any = None,
         backend: Any = None,
         optimization_level: int = 0,
+        quantum_last_token_only: bool = False,
     ):
         super().__init__()
         if block_size < 2 or (block_size & (block_size - 1)) != 0:
@@ -65,6 +66,7 @@ class CayleyUnitaryAdapter(nn.Module):
         self.sampler = sampler
         self.backend = backend
         self.optimization_level = optimization_level
+        self.quantum_last_token_only = quantum_last_token_only
 
     def cayley_blocks(self) -> torch.Tensor:
         """Compute (num_blocks, block_size, block_size) orthogonal blocks in SO(block_size)."""
@@ -101,12 +103,30 @@ class CayleyUnitaryAdapter(nn.Module):
         backend: Any = None,
         shots: int | None = None,
         optimization_level: int | None = None,
+        quantum_last_token_only: bool | None = None,
     ) -> torch.Tensor:
         """Run all blocks through a raw Qiskit SamplerV2 primitive and reconstruct signs."""
         if x.shape[-1] != self.hidden_size:
             raise ValueError(
                 f"Expected last dimension {self.hidden_size}, got {x.shape[-1]}."
             )
+
+        resolved_last_only = (
+            self.quantum_last_token_only
+            if quantum_last_token_only is None
+            else quantum_last_token_only
+        )
+        if resolved_last_only and x.ndim == 3 and x.shape[1] > 1:
+            prefix = self.forward_classical(x[:, :-1, :])
+            last = self.forward_quantum(
+                x[:, -1:, :],
+                sampler=sampler,
+                backend=backend,
+                shots=shots,
+                optimization_level=optimization_level,
+                quantum_last_token_only=False,
+            )
+            return torch.cat([prefix, last], dim=1)
 
         import numpy as np # type: ignore
         from qiskit import QuantumCircuit, transpile # type: ignore
