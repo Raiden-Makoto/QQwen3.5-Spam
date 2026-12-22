@@ -1,5 +1,3 @@
-from attention import A
-from activation import B
-from misc import C
+from . import activation, attention, misc
 
-__all__ = ["A", "B", "C"]
+__all__ = ["activation", "attention", "misc"]

@@ -20,7 +20,7 @@ class RMSNorm(nn.Module):
         hidden_states = hidden_states.to(torch.float32)
         hidden_states = _rms_norm(hidden_states, self.eps)
         if self.weight is not None:
-            hidden_states = hidden_states * (1.0 + self.weight)
+            hidden_states = hidden_states * (1.0 + self.weight.to(torch.float32))
         return hidden_states.to(input_dtype)
 
 class RMSNormGated(nn.Module):
