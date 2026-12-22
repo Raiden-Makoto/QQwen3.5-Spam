@@ -5,6 +5,7 @@ import torch.nn.functional as F # type: ignore
 
 import json
 from pathlib import Path
+from typing import Any
 
 from .utilities import RecurrentGDRule
 from ..misc.rmsnorm import RMSNormGated, RMSNorm
@@ -58,19 +59,35 @@ class GatedDeltaNet(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
+        layer_idx: int | None = None,
+        cache: Any = None,
     ) -> torch.Tensor:
-        if attention_mask is not None:
-            hidden_states = (hidden_states * attention_mask[:, :, None]).to(hidden_states.dtype)
-
         B, S, _ = hidden_states.shape
+        if attention_mask is not None:
+            cur_mask = attention_mask[:, -S:].to(device=hidden_states.device)
+            hidden_states = (hidden_states * cur_mask[:, :, None]).to(hidden_states.dtype)
 
         qkv = self.in_proj_qkv(hidden_states)
         z = self.in_proj_z(hidden_states).reshape(B, S, self.num_v_heads, self.head_v_dim)
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        # Causal conv1d: nn.Conv1d pads both sides by (K-1), so [..., :S] drops the right pad
-        qkv = F.silu(self.conv1d(qkv.transpose(1, 2))[..., :S].transpose(1, 2))
+        # Causal depthwise conv1d with optional state caching
+        conv_state, rec_state = (
+            cache.get_linear_state(layer_idx)
+            if (cache is not None and layer_idx is not None)
+            else (None, None)
+        )
+        K = self.conv_kernel_size
+        u = qkv.transpose(1, 2)  # (B, conv_dim, S)
+        if conv_state is None:
+            u_cat = F.pad(u, (K - 1, 0))
+        else:
+            u_cat = torch.cat([conv_state.to(device=u.device, dtype=u.dtype), u], dim=-1)
+        qkv = F.silu(
+            F.conv1d(u_cat, self.conv1d.weight, self.conv1d.bias, padding=0, groups=self.conv_dim).transpose(1, 2)
+        )
+        new_conv_state = u_cat[:, :, -(K - 1):] if K > 1 else u_cat[:, :, :0]
 
         q, k, v = torch.split(qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         q = q.reshape(B, S, self.num_k_heads, self.head_k_dim)
@@ -80,7 +97,9 @@ class GatedDeltaNet(nn.Module):
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         beta = torch.sigmoid(b)
 
-        core_out, _ = RecurrentGDRule(q, k, v, g, beta)
+        core_out, new_rec_state = RecurrentGDRule(q, k, v, g, beta, state=rec_state)
+        if cache is not None and layer_idx is not None:
+            cache.update_linear_state(layer_idx, new_conv_state, new_rec_state)
 
         core_out = self.norm(core_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
         core_out = core_out.reshape(B, S, self.value_dim)
@@ -113,6 +132,8 @@ class GatedGQA(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
+        layer_idx: int | None = None,
+        cache: Any = None,
     ) -> torch.Tensor:
         B, S, _ = hidden_states.shape
         cos, sin = position_embeddings
@@ -126,15 +147,32 @@ class GatedGQA(nn.Module):
         v = v.transpose(1, 2)
         q, k = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
 
+        if cache is not None and layer_idx is not None:
+            k, v = cache.update_kv(layer_idx, k, v)
+
+        T_total = k.shape[2]
+        past_len = T_total - S
+
         if attention_mask is None:
-            sdpa_mask = None
-            is_causal = True
+            if past_len == 0:
+                sdpa_mask = None
+                is_causal = True
+            elif S == 1:
+                sdpa_mask = None
+                is_causal = False
+            else:
+                q_pos = torch.arange(past_len, past_len + S, device=q.device)[:, None]
+                k_pos = torch.arange(T_total, device=q.device)[None, :]
+                sdpa_mask = (k_pos <= q_pos)[None, None, :, :]
+                is_causal = False
         elif attention_mask.ndim == 2:
+            q_pos = torch.arange(past_len, past_len + S, device=q.device)[:, None]
+            k_pos = torch.arange(T_total, device=q.device)[None, :]
+            causal = k_pos <= q_pos
             key_valid = attention_mask.to(device=q.device, dtype=torch.bool)[:, None, None, :]
-            causal = torch.ones((S, S), device=q.device, dtype=torch.bool).tril()
             sdpa_mask = causal[None, None, :, :] & key_valid
             # Prevent NaN in softmax for any all-masked query rows (e.g. left-padding)
-            diag = torch.eye(S, device=q.device, dtype=torch.bool)[None, None, :, :]
+            diag = (k_pos == q_pos)[None, None, :, :]
             sdpa_mask = sdpa_mask | (~sdpa_mask.any(dim=-1, keepdim=True) & diag)
             is_causal = False
         elif attention_mask.ndim == 4:
@@ -142,7 +180,7 @@ class GatedGQA(nn.Module):
             is_causal = False
         else:
             raise ValueError(
-                f"Expected attention_mask to be None, 2D (B, S), or 4D (B, 1, S, S), got {tuple(attention_mask.shape)}."
+                f"Expected attention_mask to be None, 2D (B, T), or 4D (B, 1, S, T), got {tuple(attention_mask.shape)}."
             )
 
         attn_out = F.scaled_dot_product_attention(

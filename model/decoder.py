@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from typing import Any
 
 import torch # type: ignore
 import torch.nn as nn # type: ignore
@@ -15,16 +16,26 @@ text_config = config["text_config"]
 
 
 def _build_full_attention_mask(
-    attention_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    seq_len: int,
+    past_len: int,
     device: torch.device,
-) -> torch.Tensor:
-    """Convert a 2D (B, S) mask to a 4D (B, 1, S, S) causal + key-padding boolean mask."""
-    seq_len = attention_mask.shape[1]
+) -> torch.Tensor | None:
+    """Build a 4D (B|1, 1, S, past_len+S) lower-right causal (+ optional padding) bool mask."""
+    total_len = past_len + seq_len
+    q_pos = torch.arange(past_len, total_len, device=device)[:, None]
+    k_pos = torch.arange(total_len, device=device)[None, :]
+    causal = k_pos <= q_pos  # (S, total_len)
+
+    if attention_mask is None:
+        if past_len == 0 or seq_len == 1:
+            return None
+        return causal[None, None, :, :]
+
     key_valid = attention_mask.to(device=device, dtype=torch.bool)[:, None, None, :]
-    causal = torch.ones((seq_len, seq_len), device=device, dtype=torch.bool).tril()
     sdpa_mask = causal[None, None, :, :] & key_valid
     # Prevent NaN in softmax for any all-masked query rows (e.g. left-padding)
-    diag = torch.eye(seq_len, device=device, dtype=torch.bool)[None, None, :, :]
+    diag = (k_pos == q_pos)[None, None, :, :]
     return sdpa_mask | (~sdpa_mask.any(dim=-1, keepdim=True) & diag)
 
 
@@ -50,15 +61,28 @@ class DecoderLayer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         full_attention_mask: torch.Tensor | None = None,
+        layer_idx: int | None = None,
+        cache: Any = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
 
         if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states, attention_mask=attention_mask)
+            hidden_states = self.linear_attn(
+                hidden_states,
+                attention_mask=attention_mask,
+                layer_idx=layer_idx,
+                cache=cache,
+            )
         else:
             mask = full_attention_mask if full_attention_mask is not None else attention_mask
-            hidden_states = self.self_attn(hidden_states, position_embeddings, attention_mask=mask)
+            hidden_states = self.self_attn(
+                hidden_states,
+                position_embeddings,
+                attention_mask=mask,
+                layer_idx=layer_idx,
+                cache=cache,
+            )
 
         hidden_states = residual + hidden_states
 
@@ -82,26 +106,35 @@ class DecoderStack(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
+        cache: Any = None,
     ) -> torch.Tensor:
+        seq_len = hidden_states.shape[1]
+        past_len = cache.get_seq_length() if cache is not None else 0
+
         if attention_mask is None:
             lin_mask = None
-            full_mask = None
+            full_mask = _build_full_attention_mask(None, seq_len, past_len, hidden_states.device)
         elif attention_mask.ndim == 2:
             lin_mask = attention_mask
-            full_mask = _build_full_attention_mask(attention_mask, hidden_states.device)
+            full_mask = _build_full_attention_mask(attention_mask, seq_len, past_len, hidden_states.device)
         elif attention_mask.ndim == 4:
             lin_mask = None
             full_mask = attention_mask.to(device=hidden_states.device)
         else:
             raise ValueError(
-                f"Expected attention_mask to be None, 2D (B, S), or 4D (B, 1, S, S), got {tuple(attention_mask.shape)}."
+                f"Expected attention_mask to be None, 2D (B, T), or 4D (B, 1, S, T), got {tuple(attention_mask.shape)}."
             )
 
-        for layer in self.layers:
+        for idx, layer in enumerate(self.layers):
             hidden_states = layer(
                 hidden_states,
                 position_embeddings,
                 attention_mask=lin_mask,
                 full_attention_mask=full_mask,
+                layer_idx=idx,
+                cache=cache,
             )
+
+        if cache is not None:
+            cache.advance(seq_len)
         return hidden_states
