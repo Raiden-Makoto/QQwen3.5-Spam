@@ -109,6 +109,10 @@ class QQwen3_5(nn.Module):
             p.requires_grad = True
         return sum(p.numel() for p in cua_params)
 
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        """Enable or disable gradient checkpointing on the decoder stack."""
+        self.decoder.set_gradient_checkpointing(enabled)
+
     def set_quantum_mode(self, enabled: bool, **kwargs: Any) -> None:
         """Toggle ``use_quantum`` (and optional SamplerV2 kwargs) across all CUAs."""
         self.decoder.set_quantum_mode(enabled, **kwargs)

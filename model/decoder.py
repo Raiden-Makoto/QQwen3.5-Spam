@@ -5,6 +5,7 @@ from typing import Any
 
 import torch # type: ignore
 import torch.nn as nn # type: ignore
+from torch.utils.checkpoint import checkpoint # type: ignore
 
 from layers.activation import SwiGLUMLP
 from layers.attention import GatedDeltaNet, GatedGQA
@@ -126,6 +127,7 @@ class DecoderStack(nn.Module):
                 cua_layer_set.add(idx)
 
         extra = dict(cua_kwargs or {})
+        self.gradient_checkpointing: bool = False
         self.layers = nn.ModuleList([
             DecoderLayer(
                 lt,
@@ -156,6 +158,10 @@ class DecoderStack(nn.Module):
                     raise AttributeError(f"CayleyUnitaryAdapter has no attribute {k!r}.")
                 setattr(cua, k, v)
 
+    def set_gradient_checkpointing(self, enabled: bool) -> None:
+        """Enable or disable activation checkpointing across decoder layers during training."""
+        self.gradient_checkpointing = bool(enabled)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -180,15 +186,56 @@ class DecoderStack(nn.Module):
                 f"Expected attention_mask to be None, 2D (B, T), or 4D (B, 1, S, T), got {tuple(attention_mask.shape)}."
             )
 
-        for idx, layer in enumerate(self.layers):
-            hidden_states = layer(
-                hidden_states,
-                position_embeddings,
-                attention_mask=lin_mask,
-                full_attention_mask=full_mask,
-                layer_idx=idx,
-                cache=cache,
-            )
+        use_ckpt = self.gradient_checkpointing and self.training and cache is None
+        if use_ckpt:
+            if hidden_states.requires_grad:
+                first_grad_layer = 0
+            else:
+                first_grad_layer = len(self.layers)
+                for i, lyr in enumerate(self.layers):
+                    if any(p.requires_grad for p in lyr.parameters()):
+                        first_grad_layer = i
+                        break
+            cos, sin = position_embeddings
+            for idx, layer in enumerate(self.layers):
+                if idx < first_grad_layer:
+                    with torch.no_grad():
+                        hidden_states = layer(
+                            hidden_states,
+                            position_embeddings,
+                            attention_mask=lin_mask,
+                            full_attention_mask=full_mask,
+                            layer_idx=idx,
+                            cache=None,
+                        )
+                else:
+                    def _layer_fn(
+                        h: torch.Tensor,
+                        c: torch.Tensor,
+                        s: torch.Tensor,
+                        _layer: DecoderLayer = layer,
+                        _idx: int = idx,
+                    ) -> torch.Tensor:
+                        return _layer(
+                            h,
+                            (c, s),
+                            attention_mask=lin_mask,
+                            full_attention_mask=full_mask,
+                            layer_idx=_idx,
+                            cache=None,
+                        )
+
+                    hidden_states = checkpoint(_layer_fn, hidden_states, cos, sin, use_reentrant=False)
+        else:
+            for idx, layer in enumerate(self.layers):
+                hidden_states = layer(
+                    hidden_states,
+                    position_embeddings,
+                    attention_mask=lin_mask,
+                    full_attention_mask=full_mask,
+                    layer_idx=idx,
+                    cache=cache,
+                )
 
         if cache is not None:
             cache.advance(seq_len)

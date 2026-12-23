@@ -1,12 +1,14 @@
 import argparse
 import gc
 import json
+import math
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+import psutil # type: ignore
 from sklearn.metrics import ( # type: ignore
     accuracy_score,
     average_precision_score,
@@ -18,7 +20,7 @@ from sklearn.model_selection import train_test_split # type: ignore
 import torch # type: ignore
 import torch.nn as nn # type: ignore
 import torch.nn.functional as F # type: ignore
-from torch.utils.data import DataLoader, Subset, WeightedRandomSampler # type: ignore
+from torch.utils.data import DataLoader, Sampler, Subset, WeightedRandomSampler # type: ignore
 
 from data import SMSSpamDataset, build_sms_spam_dataloaders
 from model import DEFAULT_CUA_LAYERS, QQwen3_5
@@ -31,6 +33,79 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
     if torch.backends.mps.is_available():
         torch.mps.manual_seed(seed)
+
+
+class LengthBucketBatchSampler(Sampler[list[int]]):
+    """Group similar-length examples into batches to minimize dynamic padding on MPS."""
+
+    def __init__(
+        self,
+        lengths: Sequence[int],
+        batch_size: int,
+        shuffle: bool = True,
+        pool_mult: int = 32,
+        seed: int = 42,
+    ):
+        self.lengths = list(lengths)
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.pool_mult = pool_mult
+        self.seed = seed
+        self.epoch = 0
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.lengths) / self.batch_size)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        n = len(self.lengths)
+        if not self.shuffle:
+            ordered = sorted(range(n), key=lambda i: self.lengths[i])
+            for start in range(0, n, self.batch_size):
+                yield ordered[start : start + self.batch_size]
+            return
+
+        rng = random.Random(self.seed + self.epoch)
+        self.epoch += 1
+        indices = list(range(n))
+        rng.shuffle(indices)
+
+        pool_size = self.batch_size * self.pool_mult
+        batches: list[list[int]] = []
+        for pool_start in range(0, n, pool_size):
+            pool = indices[pool_start : pool_start + pool_size]
+            pool.sort(key=lambda i: self.lengths[i])
+            for b_start in range(0, len(pool), self.batch_size):
+                batches.append(pool[b_start : b_start + self.batch_size])
+
+        rng.shuffle(batches)
+        yield from batches
+
+
+def _dataset_prompt_lengths(dataset: SMSSpamDataset | Subset) -> list[int]:
+    if isinstance(dataset, Subset):
+        base = dataset.dataset
+        return [len(base.texts[i]) for i in dataset.indices]
+    return [len(t) for t in dataset.texts]
+
+
+def _wrap_bucketed_loader(
+    loader: DataLoader,
+    shuffle: bool,
+    seed: int,
+) -> DataLoader:
+    lengths = _dataset_prompt_lengths(loader.dataset)
+    batch_sampler = LengthBucketBatchSampler(
+        lengths=lengths,
+        batch_size=loader.batch_size,
+        shuffle=shuffle,
+        seed=seed,
+    )
+    return DataLoader(
+        loader.dataset,
+        batch_sampler=batch_sampler,
+        collate_fn=loader.collate_fn,
+        num_workers=loader.num_workers,
+    )
 
 
 def stratified_subset(
@@ -59,7 +134,10 @@ def _maybe_subset_loader(
     class_weights: torch.Tensor | None = None,
 ) -> DataLoader:
     if max_samples is None or max_samples >= len(loader.dataset):
-        return loader
+        if balanced:
+            return loader
+        return _wrap_bucketed_loader(loader, shuffle=shuffle, seed=seed)
+
     sub_ds = stratified_subset(loader.dataset, max_samples, seed)
     generator = torch.Generator().manual_seed(seed)
     if balanced and class_weights is not None:
@@ -78,14 +156,14 @@ def _maybe_subset_loader(
             collate_fn=loader.collate_fn,
             num_workers=loader.num_workers,
         )
-    return DataLoader(
+    sub_loader = DataLoader(
         sub_ds,
         batch_size=loader.batch_size,
-        shuffle=shuffle,
-        generator=generator if shuffle else None,
+        shuffle=False,
         collate_fn=loader.collate_fn,
         num_workers=loader.num_workers,
     )
+    return _wrap_bucketed_loader(sub_loader, shuffle=shuffle, seed=seed)
 
 
 def prepare_regular_trainable(
@@ -137,6 +215,33 @@ def _empty_device_cache(device: torch.device) -> None:
         torch.mps.empty_cache()
     elif device.type == "cuda":
         torch.cuda.empty_cache()
+
+
+def get_memory_gb(device: torch.device) -> tuple[float, float]:
+    """Return (process_rss_gb, mps_driver_allocated_gb)."""
+    rss_gb = psutil.Process().memory_info().rss / (1024**3)
+    mps_gb = (
+        torch.mps.driver_allocated_memory() / (1024**3)
+        if device.type == "mps" and torch.backends.mps.is_available()
+        else 0.0
+    )
+    return rss_gb, mps_gb
+
+
+def configure_mps_memory_limit(max_ram_gb: float) -> None:
+    """Apply a hard per-process MPS memory fraction capped at max_ram_gb."""
+    if not torch.backends.mps.is_available() or max_ram_gb <= 0:
+        return
+    rec_gb = torch.mps.recommended_max_memory() / (1024**3)
+    if rec_gb > 0 and max_ram_gb < rec_gb:
+        frac = min(0.95, max_ram_gb / rec_gb)
+        torch.mps.set_per_process_memory_fraction(frac)
+        print(
+            f"MPS memory cap: {max_ram_gb:.2f} GB (fraction={frac:.3f} of {rec_gb:.2f} GB recommended)",
+            flush=True,
+        )
+    else:
+        print(f"MPS recommended max memory: {rec_gb:.2f} GB (cap={max_ram_gb:.2f} GB)", flush=True)
 
 
 @torch.no_grad()
@@ -235,12 +340,12 @@ def print_comparison_table(results: dict[str, dict[str, Any]]) -> None:
         if "test_quantum" in results["cua"]:
             q = results["cua"]["test_quantum"]
             agree = q.get("pred_agreement", float("nan"))
-            rows.append((f"Qwen + CUA SamplerV2", q, f"agree={agree:.2%}"))
+            rows.append(("Qwen + CUA SamplerV2", q, f"agree={agree:.2%}"))
 
-    print()
-    print("=" * 94)
-    print(f"{'Model / Eval':<24} {'Params / Note':<14} {'Loss':>7} {'Acc':>7} {'Prec':>7} {'Rec':>7} {'F1':>7} {'PR-AUC':>7}")
-    print("-" * 94)
+    print(flush=True)
+    print("=" * 94, flush=True)
+    print(f"{'Model / Eval':<24} {'Params / Note':<14} {'Loss':>7} {'Acc':>7} {'Prec':>7} {'Rec':>7} {'F1':>7} {'PR-AUC':>7}", flush=True)
+    print("-" * 94, flush=True)
     for label, m, note in rows:
         print(
             f"{label:<24} {note:<14} "
@@ -249,17 +354,31 @@ def print_comparison_table(results: dict[str, dict[str, Any]]) -> None:
             f"{_fmt_metric(m['precision']):>7} "
             f"{_fmt_metric(m['recall']):>7} "
             f"{_fmt_metric(m['f1']):>7} "
-            f"{_fmt_metric(m['pr_auc']):>7}"
+            f"{_fmt_metric(m['pr_auc']):>7}",
+            flush=True,
         )
-    print("=" * 94)
+    print("=" * 94, flush=True)
 
 
 def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
-    print(f"\n{'#' * 78}")
-    print(f"RUN MODE: {mode.upper()}  |  layers={args.cua_layers}  |  epochs={args.epochs}  |  lr={args.lr}")
-    print(f"{'#' * 78}")
+    if args.grad_accum < 1:
+        raise ValueError(f"--grad-accum must be >= 1, got {args.grad_accum}")
+
+    print(f"\n{'#' * 78}", flush=True)
+    print(
+        f"RUN MODE: {mode.upper()}  |  layers={args.cua_layers}  |  epochs={args.epochs}  |  "
+        f"bs={args.batch_size}x{args.grad_accum}  |  max_len={args.max_length}  |  "
+        f"ckpt={not args.no_grad_checkpointing}  |  pow2={not args.no_pow2_buckets}  |  "
+        f"max_ram={args.max_ram_gb:.2f}GB  |  lr={args.lr}",
+        flush=True,
+    )
+    print(f"{'#' * 78}", flush=True)
 
     set_seed(args.seed)
+    want_mps = (args.device == "mps") or (args.device is None and torch.backends.mps.is_available())
+    if want_mps:
+        configure_mps_memory_limit(args.max_ram_gb)
+
     cua_layers = tuple(args.cua_layers) if mode == "cua" else ()
     t_load = time.perf_counter()
     model = QQwen3_5.from_pretrained(
@@ -268,8 +387,14 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         local_files_only=True,
         device=args.device,
     )
+    model.set_gradient_checkpointing(not args.no_grad_checkpointing)
     _sync_device(model.device)
-    print(f"Loaded model on {model.device} in {time.perf_counter() - t_load:.2f}s")
+    rss0, mps0 = get_memory_gb(model.device)
+    print(
+        f"Loaded model on {model.device} in {time.perf_counter() - t_load:.2f}s "
+        f"(rss={rss0:.2f}GB mps={mps0:.2f}GB)",
+        flush=True,
+    )
 
     if mode == "cua":
         trainable_count = model.freeze_backbone()
@@ -279,7 +404,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         trainable_params, trainable_names = prepare_regular_trainable(model, args.cua_layers)
         trainable_count = sum(p.numel() for p in trainable_params)
         trainable_desc = f"float32 RMSNorms ({len(trainable_names)} tensors)"
-    print(f"Trainable: {trainable_count:,} params ({trainable_desc})")
+    print(f"Trainable: {trainable_count:,} params ({trainable_desc})", flush=True)
 
     bundle = build_sms_spam_dataloaders(
         model.tokenizer,
@@ -288,6 +413,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         max_length=args.max_length,
         seed=args.seed,
         balanced_sampling=args.balanced_sampling,
+        pad_to_power_of_two=not args.no_pow2_buckets,
     )
     ham_id = bundle["ham_token_id"]
     spam_id = bundle["spam_token_id"]
@@ -313,16 +439,21 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         seed=args.seed,
         shuffle=False,
     )
+    num_batches = len(train_loader)
+    steps_per_epoch = math.ceil(num_batches / args.grad_accum)
     print(
-        f"Data: train={len(train_loader.dataset)}  val={len(val_loader.dataset)}  "
-        f"test={len(test_loader.dataset)}  ham_id={ham_id}  spam_id={spam_id}"
+        f"Data: train={len(train_loader.dataset)} ({num_batches} batches, "
+        f"{steps_per_epoch} opt steps/ep)  val={len(val_loader.dataset)}  "
+        f"test={len(test_loader.dataset)}  ham_id={ham_id}  spam_id={spam_id}",
+        flush=True,
     )
 
     zero_shot_val, _ = evaluate(model, val_loader, ham_id, spam_id, class_weights)
     print(
         f"Epoch 0 (zero-shot val): loss={zero_shot_val['loss']:.4f}  "
         f"acc={zero_shot_val['accuracy']:.4f}  f1={zero_shot_val['f1']:.4f}  "
-        f"pr_auc={_fmt_metric(zero_shot_val['pr_auc'])}"
+        f"pr_auc={_fmt_metric(zero_shot_val['pr_auc'])}",
+        flush=True,
     )
 
     optimizer = torch.optim.AdamW(
@@ -332,7 +463,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
-        T_max=max(args.epochs * len(train_loader), 1),
+        T_max=max(args.epochs * steps_per_epoch, 1),
     )
 
     best_score = (zero_shot_val["f1"], -zero_shot_val["loss"])
@@ -345,24 +476,59 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         t_ep = time.perf_counter()
         running_loss = 0.0
         seen = 0
+        optimizer.zero_grad()
 
-        for batch in train_loader:
-            optimizer.zero_grad()
+        for step_idx, batch in enumerate(train_loader):
+            window_start = (step_idx // args.grad_accum) * args.grad_accum
+            window_size = min(args.grad_accum, num_batches - window_start)
+            is_window_end = (step_idx + 1 == window_start + window_size)
+
             logits = model(batch["input_ids"], attention_mask=batch["attention_mask"])
             pair_logits = logits[:, [ham_id, spam_id]].float()
             labels = batch["labels"].to(model.device)
             loss = F.cross_entropy(pair_logits, labels, weight=class_weights)
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss encountered in {mode} epoch {epoch}: {loss.item()}")
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
-            optimizer.step()
-            scheduler.step()
+            loss_val = loss.item()
+            if not math.isfinite(loss_val):
+                raise RuntimeError(
+                    f"Non-finite loss encountered in {mode} epoch {epoch} step {step_idx + 1}: {loss_val}"
+                )
+            (loss / window_size).backward()
+            del logits, pair_logits, loss
 
-            running_loss += loss.item() * labels.shape[0]
+            if is_window_end:
+                torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                _empty_device_cache(model.device)
+
+            running_loss += loss_val * labels.shape[0]
             seen += labels.shape[0]
 
+            step_num = step_idx + 1
+            if is_window_end or step_num % 16 == 0:
+                rss_gb, mps_gb = get_memory_gb(model.device)
+                if max(rss_gb, mps_gb) > args.max_ram_gb:
+                    raise MemoryError(
+                        f"Memory cap exceeded: rss={rss_gb:.2f}GB mps={mps_gb:.2f}GB > max_ram_gb={args.max_ram_gb:.2f}GB"
+                    )
+            if args.log_every > 0 and (step_num % args.log_every == 0 or step_num == num_batches):
+                _sync_device(model.device)
+                rss_gb, mps_gb = get_memory_gb(model.device)
+                elapsed = time.perf_counter() - t_ep
+                sec_per_step = elapsed / step_num
+                eta_min = (num_batches - step_num) * sec_per_step / 60.0
+                print(
+                    f"  [ep {epoch}] step {step_num:3d}/{num_batches} "
+                    f"shape={tuple(batch['input_ids'].shape)} | "
+                    f"loss={running_loss / max(seen, 1):.4f} | "
+                    f"{sec_per_step:.2f}s/step | eta={eta_min:.1f}m | "
+                    f"rss={rss_gb:.2f}GB mps={mps_gb:.2f}GB",
+                    flush=True,
+                )
+
         _sync_device(model.device)
+        _empty_device_cache(model.device)
         train_loss = running_loss / max(seen, 1)
         val_metrics, _ = evaluate(model, val_loader, ham_id, spam_id, class_weights)
         dt_ep = time.perf_counter() - t_ep
@@ -388,7 +554,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             f"Epoch {epoch:2d}/{args.epochs} ({dt_ep:5.1f}s): "
             f"train_loss={train_loss:.4f}  val_loss={val_metrics['loss']:.4f}  "
             f"val_acc={val_metrics['accuracy']:.4f}  val_f1={val_metrics['f1']:.4f}  "
-            f"val_pr_auc={_fmt_metric(val_metrics['pr_auc'])}{mark}"
+            f"val_pr_auc={_fmt_metric(val_metrics['pr_auc'])}{mark}",
+            flush=True,
         )
 
     # Restore best trainable weights & save lightweight checkpoint
@@ -412,7 +579,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         f"loss={test_metrics['loss']:.4f}  acc={test_metrics['accuracy']:.4f}  "
         f"prec={test_metrics['precision']:.4f}  rec={test_metrics['recall']:.4f}  "
         f"f1={test_metrics['f1']:.4f}  roc_auc={_fmt_metric(test_metrics['roc_auc'])}  "
-        f"pr_auc={_fmt_metric(test_metrics['pr_auc'])}"
+        f"pr_auc={_fmt_metric(test_metrics['pr_auc'])}",
+        flush=True,
     )
 
     result: dict[str, Any] = {
@@ -433,7 +601,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         q_cap = None if args.quantum_eval_samples <= 0 else args.quantum_eval_samples
         print(
             f"Evaluating live SamplerV2 ({args.quantum_shots} shots, "
-            f"samples={q_cap or 'all'})..."
+            f"samples={q_cap or 'all'})...",
+            flush=True,
         )
         t_q = time.perf_counter()
         model.set_quantum_mode(
@@ -460,13 +629,14 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             f"Test [cua SamplerV2, {dt_q:.1f}s]: "
             f"acc={q_metrics['accuracy']:.4f}  f1={q_metrics['f1']:.4f}  "
             f"pr_auc={_fmt_metric(q_metrics['pr_auc'])}  "
-            f"classical_agreement={agreement:.2%}"
+            f"classical_agreement={agreement:.2%}",
+            flush=True,
         )
 
     metrics_path = run_dir / "metrics.json"
     metrics_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(f"Saved checkpoint -> {ckpt_path}")
-    print(f"Saved metrics    -> {metrics_path}")
+    print(f"Saved checkpoint -> {ckpt_path}", flush=True)
+    print(f"Saved metrics    -> {metrics_path}", flush=True)
 
     device = model.device
     del optimizer, scheduler, model
@@ -482,15 +652,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mode", choices=["regular", "cua", "both"], default="both")
     parser.add_argument("--cua-layers", type=int, nargs="+", default=list(DEFAULT_CUA_LAYERS))
     parser.add_argument("--epochs", type=int, default=3)
-    parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--eval-batch-size", type=int, default=32)
-    parser.add_argument("--lr", type=float, default=2e-2)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--eval-batch-size", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=5e-3)
     parser.add_argument("--weight-decay", type=float, default=0.0)
-    parser.add_argument("--max-length", type=int, default=256)
+    parser.add_argument("--max-length", type=int, default=128)
+    parser.add_argument("--max-ram-gb", type=float, default=13.5)
+    parser.add_argument("--no-grad-checkpointing", action="store_true")
+    parser.add_argument("--no-pow2-buckets", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--balanced-sampling", action="store_true")
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-eval-samples", type=int, default=None)
+    parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--eval-quantum", action="store_true")
     parser.add_argument("--quantum-shots", type=int, default=2048)
     parser.add_argument("--quantum-eval-samples", type=int, default=32)

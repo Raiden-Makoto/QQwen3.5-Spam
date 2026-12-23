@@ -7,6 +7,7 @@ from zipfile import ZipFile
 
 from sklearn.model_selection import train_test_split # type: ignore
 import torch # type: ignore
+import torch.nn.functional as F # type: ignore
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler # type: ignore
 
 UCI_SMS_SPAM_URL = "https://archive.ics.uci.edu/static/public/228/sms+spam+collection.zip"
@@ -158,8 +159,16 @@ class SMSSpamDataset(Dataset):
         }
 
 
+def _next_power_of_two(n: int, min_val: int, max_val: int) -> int:
+    """Return smallest power of 2 >= max(n, min_val), capped at max_val."""
+    target = max(min_val, 1)
+    while target < n and target < max_val:
+        target <<= 1
+    return min(target, max_val)
+
+
 class SMSSpamCollator:
-    """Dynamic-padding collator returning left-padded tensors by default."""
+    """Dynamic-padding collator with optional power-of-2 bucket padding (e.g. {32, 64, 128})."""
 
     def __init__(
         self,
@@ -168,6 +177,8 @@ class SMSSpamCollator:
         spam_token_id: int,
         max_length: int = 256,
         padding_side: str = "left",
+        pad_to_power_of_two: bool = True,
+        min_bucket_len: int = 32,
     ):
         if padding_side not in ("left", "right"):
             raise ValueError(f"padding_side must be 'left' or 'right', got {padding_side!r}")
@@ -176,6 +187,8 @@ class SMSSpamCollator:
         self.spam_token_id = spam_token_id
         self.max_length = max_length
         self.padding_side = padding_side
+        self.pad_to_power_of_two = pad_to_power_of_two
+        self.min_bucket_len = min_bucket_len
         if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
@@ -195,9 +208,22 @@ class SMSSpamCollator:
             max_length=self.max_length,
             return_tensors="pt",
         )
+        input_ids = enc["input_ids"]
+        attention_mask = enc["attention_mask"]
+
+        if self.pad_to_power_of_two:
+            cur_len = input_ids.shape[1]
+            target_len = _next_power_of_two(cur_len, self.min_bucket_len, self.max_length)
+            if target_len > cur_len:
+                pad_len = target_len - cur_len
+                pad_spec = (pad_len, 0) if self.padding_side == "left" else (0, pad_len)
+                pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else 0
+                input_ids = F.pad(input_ids, pad_spec, value=pad_id)
+                attention_mask = F.pad(attention_mask, pad_spec, value=0)
+
         return {
-            "input_ids": enc["input_ids"],
-            "attention_mask": enc["attention_mask"],
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
             "labels": labels,
             "target_token_ids": target_token_ids,
         }
@@ -226,6 +252,8 @@ def build_sms_spam_dataloaders(
     deduplicate: bool = True,
     balanced_sampling: bool = False,
     padding_side: str = "left",
+    pad_to_power_of_two: bool = True,
+    min_bucket_len: int = 32,
     prompt_template: str = DEFAULT_PROMPT_TEMPLATE,
     ham_token: str = " Ham",
     spam_token: str = " Spam",
@@ -257,6 +285,8 @@ def build_sms_spam_dataloaders(
         spam_token_id=spam_token_id,
         max_length=max_length,
         padding_side=padding_side,
+        pad_to_power_of_two=pad_to_power_of_two,
+        min_bucket_len=min_bucket_len,
     )
 
     generator = torch.Generator().manual_seed(seed)
