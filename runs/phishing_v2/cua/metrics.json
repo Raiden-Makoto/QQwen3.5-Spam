@@ -1,0 +1,271 @@
+{
+  "mode": "cua",
+  "dataset": "phishing_v2",
+  "num_classes": 4,
+  "class_names": [
+    "legitimate_email",
+    "phishing_email",
+    "legitimate_url",
+    "phishing_url"
+  ],
+  "short_class_names": [
+    "Legit Email",
+    "Phish Email",
+    "Legit URL",
+    "Phish URL"
+  ],
+  "label_token_ids": [
+    357,
+    417,
+    351,
+    414
+  ],
+  "max_length": 256,
+  "cua_layers": [
+    11,
+    15,
+    19,
+    23
+  ],
+  "trainable_params": 12288,
+  "best_epoch": 2,
+  "zero_shot_val": {
+    "samples": 1000.0,
+    "loss": 1.1822870478630065,
+    "accuracy": 0.487,
+    "precision": 0.5398629895081717,
+    "recall": 0.487,
+    "f1": 0.4506309655844302,
+    "f1_weighted": 0.4506309655844302,
+    "roc_auc": 0.7987273333333333,
+    "pr_auc": 0.5402692257249808,
+    "per_class_f1": {
+      "legitimate_email": 0.5429447852760736,
+      "phishing_email": 0.3848396501457726,
+      "legitimate_url": 0.2873900293255132,
+      "phishing_url": 0.5873493975903614
+    },
+    "confusion_matrix": [
+      [
+        177,
+        26,
+        25,
+        22
+      ],
+      [
+        162,
+        66,
+        16,
+        6
+      ],
+      [
+        10,
+        0,
+        49,
+        191
+      ],
+      [
+        53,
+        1,
+        1,
+        195
+      ]
+    ]
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.439934329595929,
+      "val": {
+        "samples": 1000.0,
+        "loss": 0.31123634435329584,
+        "accuracy": 0.871,
+        "precision": 0.8722284650695749,
+        "recall": 0.871,
+        "f1": 0.8698107814072915,
+        "f1_weighted": 0.8698107814072914,
+        "roc_auc": 0.9754333333333333,
+        "pr_auc": 0.9287255395927507,
+        "per_class_f1": {
+          "legitimate_email": 0.779467680608365,
+          "phishing_email": 0.7612903225806451,
+          "legitimate_url": 0.970873786407767,
+          "phishing_url": 0.9676113360323887
+        },
+        "confusion_matrix": [
+          [
+            205,
+            38,
+            3,
+            4
+          ],
+          [
+            71,
+            177,
+            1,
+            1
+          ],
+          [
+            0,
+            0,
+            250,
+            0
+          ],
+          [
+            0,
+            0,
+            11,
+            239
+          ]
+        ]
+      },
+      "lr": 0.003750000000000001,
+      "seconds": 871.2819914580323,
+      "is_best": true
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.259674409032322,
+      "val": {
+        "samples": 1000.0,
+        "loss": 0.25091694587725216,
+        "accuracy": 0.895,
+        "precision": 0.8948547624483439,
+        "recall": 0.895,
+        "f1": 0.8943083253340126,
+        "f1_weighted": 0.8943083253340126,
+        "roc_auc": 0.9826786666666667,
+        "pr_auc": 0.949831440518771,
+        "per_class_f1": {
+          "legitimate_email": 0.8038834951456311,
+          "phishing_email": 0.799163179916318,
+          "legitimate_url": 0.9900596421471173,
+          "phishing_url": 0.9841269841269841
+        },
+        "confusion_matrix": [
+          [
+            207,
+            37,
+            2,
+            4
+          ],
+          [
+            58,
+            191,
+            0,
+            1
+          ],
+          [
+            0,
+            0,
+            249,
+            1
+          ],
+          [
+            0,
+            0,
+            2,
+            248
+          ]
+        ]
+      },
+      "lr": 0.00125,
+      "seconds": 887.6177357078996,
+      "is_best": true
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.21051953215157265,
+      "val": {
+        "samples": 1000.0,
+        "loss": 0.24991107704816387,
+        "accuracy": 0.891,
+        "precision": 0.890246621864269,
+        "recall": 0.891,
+        "f1": 0.8903160869344524,
+        "f1_weighted": 0.8903160869344524,
+        "roc_auc": 0.9825666666666667,
+        "pr_auc": 0.9498725316008895,
+        "per_class_f1": {
+          "legitimate_email": 0.793713163064833,
+          "phishing_email": 0.7933884297520661,
+          "legitimate_url": 0.9900990099009901,
+          "phishing_url": 0.9840637450199203
+        },
+        "confusion_matrix": [
+          [
+            202,
+            42,
+            2,
+            4
+          ],
+          [
+            57,
+            192,
+            0,
+            1
+          ],
+          [
+            0,
+            0,
+            250,
+            0
+          ],
+          [
+            0,
+            0,
+            3,
+            247
+          ]
+        ]
+      },
+      "lr": 0.0,
+      "seconds": 871.9242216250859,
+      "is_best": false
+    }
+  ],
+  "test": {
+    "samples": 1000.0,
+    "loss": 0.2550408824626356,
+    "accuracy": 0.894,
+    "precision": 0.8930825723127128,
+    "recall": 0.894,
+    "f1": 0.8929037392857808,
+    "f1_weighted": 0.8929037392857808,
+    "roc_auc": 0.98168,
+    "pr_auc": 0.9490090076046125,
+    "per_class_f1": {
+      "legitimate_email": 0.80859375,
+      "phishing_email": 0.7966457023060797,
+      "legitimate_url": 0.9841269841269841,
+      "phishing_url": 0.9822485207100592
+    },
+    "confusion_matrix": [
+      [
+        207,
+        36,
+        3,
+        4
+      ],
+      [
+        55,
+        190,
+        3,
+        2
+      ],
+      [
+        0,
+        0,
+        248,
+        2
+      ],
+      [
+        0,
+        1,
+        0,
+        249
+      ]
+    ]
+  },
+  "checkpoint": "runs/phishing_v2/cua/best_trainable.pt"
+}

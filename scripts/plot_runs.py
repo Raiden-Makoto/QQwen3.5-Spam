@@ -343,17 +343,18 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate plots from runs/*/metrics.json.")
-    parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
-    parser.add_argument("--out-dir", type=Path, default=Path("runs/plots"))
+    parser = argparse.ArgumentParser(description="Generate plots from <runs-dir>/*/metrics.json.")
+    parser.add_argument("--runs-dir", type=Path, default=Path("runs/phishing_v2"))
+    parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--modes", type=str, nargs="*", default=None)
     args = parser.parse_args()
 
+    out_dir = args.out_dir if args.out_dir is not None else args.runs_dir / "plots"
     runs = load_runs(args.runs_dir, modes=args.modes)
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    curves_path = args.out_dir / "training_curves.png"
-    summary_path = args.out_dir / "test_summary.png"
+    curves_path = out_dir / "training_curves.png"
+    summary_path = out_dir / "test_summary.png"
     plot_training_curves(runs, curves_path)
     plot_test_summary(runs, summary_path)
 

@@ -57,6 +57,9 @@ $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \
 │   ├── cache.py                # HybridCache (KV + conv1d + recurrent state cache)
 │   ├── decoder.py              # DecoderLayer (with mlp_cua, grad ckpt) & DecoderStack (layers.0..23)
 │   └── qwen35.py               # QQwen3_5, MPS/CUDA/CPU auto-device, generate(), safetensors loader
+├── runs/
+│   ├── sms_spam/               # v1 binary UCI SMS Spam results (plots + JSON tracked)
+│   └── phishing_v2/            # v2 4-class phishing email/URL results (plots + JSON tracked)
 ├── scripts/
 │   ├── eval_quantum.py         # Stratified noisy-vs-ideal SamplerV2 benchmark & robustness plot
 │   ├── inspect_config.py       # Inspect qwen35-config.json (shapes, blocks, param counts)
@@ -84,7 +87,7 @@ Train regular vs. CUA models and benchmark the trained CUA checkpoint across rea
 
 # Evaluate trained CUA checkpoint under realistic superconducting QPU noise
 .venv/bin/python scripts/eval_quantum.py \
-  --checkpoint runs/cua/best_trainable.pt \
+  --checkpoint runs/sms_spam/cua/best_trainable.pt \
   --presets classical ideal heron heron_mitigated eagle nisq_heavy \
   --shots 2048 --samples 32 --sampling balanced
 ```
@@ -107,9 +110,9 @@ with torch.no_grad():
     logits = model(enc["input_ids"])  # (1, 248320)
 ```
 
-## Realistic Noisy Quantum Benchmark
+## Realistic Noisy Quantum Benchmark (v1: UCI SMS Spam)
 
-Evaluated on the trained `runs/cua/best_trainable.pt` checkpoint (`n=32` balanced test messages: 16 Ham / 16 Spam, `2048` shots, `quantum_last_token_only=True`, `seed=42`):
+Evaluated on the trained `runs/sms_spam/cua/best_trainable.pt` checkpoint (`n=32` balanced test messages: 16 Ham / 16 Spam, `2048` shots, `quantum_last_token_only=True`, `seed=42`):
 
 | Regime | Acc | F1 | PR-AUC | Classical Agree | Logit Cos Sim | Spam Prob MAE | 2Q / Depth |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -128,5 +131,6 @@ Evaluated on the trained `runs/cua/best_trainable.pt` checkpoint (`n=32` balance
 - [x] End-to-end `QQwen3_5` loader & logit parity vs. HuggingFace `Qwen3_5ForCausalLM` (`cos > 0.9999`, exact top-5 match)
 - [x] Apple Silicon **MPS** backend + **`HybridCache`** (`28.28 tok/s`, `4.28×` faster than uncached MPS, identical token IDs on single & left-padded batch generation)
 - [x] In-block **`CayleyUnitaryAdapter`** (`layers (11, 15, 19, 23)`, `12,288` trainable params, step-0 exact identity)
-- [x] Full 3-epoch UCI SMS Spam runs (`regular` test F1 `0.9630` / PR-AUC `0.9958`; `cua` test F1 `0.9552` / PR-AUC `0.9929`)
+- [x] v1 UCI SMS Spam 3-epoch runs (`runs/sms_spam/`: `regular` F1 `0.9630` / PR-AUC `0.9958`; `cua` F1 `0.9552` / PR-AUC `0.9929`)
+- [x] v2 4-class Phishing Email & URL 3-epoch runs (`runs/phishing_v2/`: `regular` Macro F1 `0.9329` / PR-AUC `0.9725`; `cua` Macro F1 `0.8929` / PR-AUC `0.9490`)
 - [x] Realistic noisy Qiskit Aer `SamplerV2` simulation (`ideal`, `heron`, `eagle`, `nisq_heavy`), native basis-gate decomposition, 2Q readout mitigation, and stratified robustness benchmark (`scripts/eval_quantum.py`)

@@ -4,5 +4,17 @@ __pycache__/
 .vscode
 .env
 data/raw/
-runs/
 
+# Ignore everything under runs/ except result JSONs and PNG plots
+runs/**
+!runs/**/
+!runs/**/metrics.json
+!runs/**/quantum_noise_eval.json
+!runs/**/*.png
+
+# Explicitly ignore heavy binary/cache artifacts anywhere
+runs/**/prefix_cache/
+*.pt
+*.bin
+*.tmp
+*.safetensors

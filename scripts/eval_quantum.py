@@ -507,7 +507,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Benchmark trained Qwen3.5 + CUA across realistic noisy Aer QPU presets."
     )
-    parser.add_argument("--checkpoint", type=Path, default=Path("runs/cua/best_trainable.pt"))
+    parser.add_argument(
+        "--checkpoint", type=Path, default=Path("runs/phishing_v2/cua/best_trainable.pt")
+    )
     parser.add_argument("--dataset", choices=["sms_spam", "phishing_v2"], default=None)
     parser.add_argument(
         "--presets",
@@ -525,19 +527,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--optimization-level", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
-    parser.add_argument("--output-json", type=Path, default=Path("runs/cua/quantum_noise_eval.json"))
-    parser.add_argument("--output-plot", type=Path, default=Path("runs/plots/quantum_noise_robustness.png"))
+    parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--output-plot", type=Path, default=None)
     parser.add_argument("--plot-only", action="store_true")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    output_json = (
+        args.output_json
+        if args.output_json is not None
+        else args.checkpoint.parent / "quantum_noise_eval.json"
+    )
+    output_plot = (
+        args.output_plot
+        if args.output_plot is not None
+        else args.checkpoint.parent.parent / "plots" / "quantum_noise_robustness.png"
+    )
 
     if args.plot_only:
-        payload = json.loads(args.output_json.read_text(encoding="utf-8"))
+        payload = json.loads(output_json.read_text(encoding="utf-8"))
         print_summary_table(payload)
-        generate_robustness_plot(payload, args.output_plot)
+        generate_robustness_plot(payload, output_plot)
         return
 
     # Validate presets upfront before loading the model
@@ -720,11 +732,11 @@ def main() -> None:
         "regimes": results_map,
     }
 
-    args.output_json.parent.mkdir(parents=True, exist_ok=True)
-    args.output_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    print(f"\nSaved JSON       -> {args.output_json}", flush=True)
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    output_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"\nSaved JSON       -> {output_json}", flush=True)
     print_summary_table(payload)
-    generate_robustness_plot(payload, args.output_plot)
+    generate_robustness_plot(payload, output_plot)
 
     device = model.device
     del model

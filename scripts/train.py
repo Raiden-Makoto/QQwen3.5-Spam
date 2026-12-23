@@ -747,7 +747,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     output_dir = (
         args.output_dir
         if args.output_dir is not None
-        else (Path("runs/phishing_v2") if args.dataset == "phishing_v2" else Path("runs"))
+        else (Path("runs/phishing_v2") if args.dataset == "phishing_v2" else Path("runs/sms_spam"))
     )
 
     prefix_start_layer: int | None = None
