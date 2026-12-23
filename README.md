@@ -31,30 +31,37 @@ Each `CayleyUnitaryAdapter` (`layers/misc/cua.py`) splits the 2,048-D hidden sta
 $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \odot \operatorname{sgn}(x_n)$$
 
 - **Classical training path (`use_quantum=False`):** exact PyTorch math in `float32` (trains all 512 blocks in milliseconds with standard autograd).
-- **Quantum inference path (`use_quantum=True`):** builds `float64` `SO(4)` blocks, executes all 512 2-qubit circuits in one batched raw Qiskit `SamplerV2` run, and reconstructs `sqrt(p) * ||x_n|| * sgn(x_n)`.
+- **Quantum inference path (`use_quantum=True`):** builds `float64` `SO(4)` blocks, prepares amplitudes via pure unitary `prepare_state`, executes all 512 2-qubit circuits in one batched raw Qiskit `SamplerV2` run, and reconstructs `sqrt(p) * ||x_n|| * sgn(x_n)`.
+- **Realistic QPU noise simulation (`layers/misc/quantum_noise.py`):** superconducting hardware presets (`ideal`, `heron`, `eagle`, `nisq_heavy`) with native basis-gate decomposition (`rz`/`sx`/`x`/`cz` or `rz`/`sx`/`x`/`ecr`), 1Q/2Q depolarizing errors, `T1`/`T2` thermal relaxation decoherence, asymmetric readout errors, `noise_scale` sweeps, and 2-qubit confusion-matrix readout error mitigation.
 - **`quantum_last_token_only=True`:** optional fast prefill mode that runs classical math on prefix tokens and live `SamplerV2` on the decision token (and on every `S == 1` cached decode step).
 
 ## Repository Structure
 
 ```text
 .
+├── data/
+│   └── sms_spam.py             # Deduplicated UCI SMS Spam dataset & power-of-2 bucketed dataloaders
 ├── layers/
 │   ├── activation/
 │   │   └── swiglu.py           # SwiGLUMLP (gate_proj, up_proj, down_proj with silu)
 │   ├── attention/
 │   │   ├── core.py             # GatedDeltaNet & GatedGQA (with cache support)
 │   │   ├── rope.py             # partial 1D RoPE (64/256 dims), rotate_half, apply_rotary_pos_emb
-│   │   └── utilities.py        # L2 norm & RecurrentGDRule (float32 delta rule)
+│   │   └── utilities.py        # L2 norm, RecurrentGDRule & ChunkedGDRule (WY/UT parallel scan)
 │   └── misc/
 │       ├── cua.py              # CayleyUnitaryAdapter (PyTorch Cayley + raw Qiskit SamplerV2)
+│       ├── quantum_noise.py    # Superconducting QPU noise presets & 2Q readout mitigation
 │       ├── rmsnorm.py          # RMSNorm (zero-centered 1 + weight) & RMSNormGated
 │       └── tokenization.py     # AutoTokenizer wrapper & TokenEmbedding
 ├── model/
 │   ├── cache.py                # HybridCache (KV + conv1d + recurrent state cache)
-│   ├── decoder.py              # DecoderLayer (with mlp_cua) & DecoderStack (layers.0..23)
+│   ├── decoder.py              # DecoderLayer (with mlp_cua, grad ckpt) & DecoderStack (layers.0..23)
 │   └── qwen35.py               # QQwen3_5, MPS/CUDA/CPU auto-device, generate(), safetensors loader
-├── preflight/
-│   └── inspect_config.py       # Inspect qwen35-config.json (shapes, blocks, param counts)
+├── scripts/
+│   ├── eval_quantum.py         # Stratified noisy-vs-ideal SamplerV2 benchmark & robustness plot
+│   ├── inspect_config.py       # Inspect qwen35-config.json (shapes, blocks, param counts)
+│   ├── plot_runs.py            # Training curves & test summary plots
+│   └── train.py                # Regular vs CUA training loop (RAM-capped, checkpointed, bucketed)
 ├── qwen35-config.json          # Local copy of Qwen/Qwen3.5-2B-Base config.json
 └── requirements.txt
 ```
@@ -64,48 +71,62 @@ $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \
 Inspect the model config and layer breakdown (stdlib-only; vision encoder omitted by default):
 
 ```bash
-python3 preflight/inspect_config.py
-python3 preflight/inspect_config.py --vision         # include vision tower breakdown
-python3 preflight/inspect_config.py --expand-layers  # print all 24 layers individually
+python3 scripts/inspect_config.py
+python3 scripts/inspect_config.py --vision         # include vision tower breakdown
+python3 scripts/inspect_config.py --expand-layers  # print all 24 layers individually
 ```
 
-Load pretrained text-only weights (auto-selects `mps` / `cuda` / `cpu`), run cached generation, train the 4 in-block CUAs classically, and toggle live Qiskit `SamplerV2` inference:
+Train regular vs. CUA models and benchmark the trained CUA checkpoint across realistic noisy Aer QPU presets:
+
+```bash
+# Train both baselines (3 epochs, MPS RAM capped at 13.5 GB)
+.venv/bin/python scripts/train.py --mode both --epochs 3 --max-ram-gb 13.5
+
+# Evaluate trained CUA checkpoint under realistic superconducting QPU noise
+.venv/bin/python scripts/eval_quantum.py \
+  --checkpoint runs/cua/best_trainable.pt \
+  --presets classical ideal heron heron_mitigated eagle nisq_heavy \
+  --shots 2048 --samples 32 --sampling balanced
+```
+
+Load pretrained text-only weights and toggle realistic noisy `SamplerV2` inference in Python:
 
 ```python
 import torch
-from qiskit_aer import AerSimulator
-from qiskit_aer.primitives import SamplerV2
+from layers.misc import make_noisy_sampler
 from model import QQwen3_5
 
-# Defaults to in-block CUAs at layers (11, 15, 19, 23) — 12,288 trainable params
 model = QQwen3_5.from_pretrained("Qwen/Qwen3.5-2B-Base")
-trainable = model.freeze_backbone()
-optimizer = torch.optim.AdamW(model.cua_parameters(), lr=5e-2)
-
-# Cached greedy generation on MPS
 model.eval()
 enc = model.tokenizer("The capital of France is", return_tensors="pt")
-out_ids = model.generate(enc["input_ids"], max_new_tokens=16, use_cache=True)
-print(model.tokenizer.decode(out_ids[0]))
 
-# After classical CUA training, switch all 4 in-block CUAs to live raw SamplerV2:
-model.set_quantum_mode(
-    True,
-    shots=4096,
-    sampler=SamplerV2(),
-    backend=AerSimulator(),
-    quantum_last_token_only=True,
-)
+# Switch all 4 in-block CUAs to IBM Heron r2 noisy SamplerV2 (+ readout mitigation)
+q_cfg = make_noisy_sampler(preset="heron", shots=2048, readout_mitigation=True)
+model.set_quantum_mode(True, quantum_last_token_only=True, **q_cfg["cua_kwargs"])
 with torch.no_grad():
     logits = model(enc["input_ids"])  # (1, 248320)
 ```
 
+## Realistic Noisy Quantum Benchmark
+
+Evaluated on the trained `runs/cua/best_trainable.pt` checkpoint (`n=32` balanced test messages: 16 Ham / 16 Spam, `2048` shots, `quantum_last_token_only=True`, `seed=42`):
+
+| Regime | Acc | F1 | PR-AUC | Classical Agree | Logit Cos Sim | Spam Prob MAE | 2Q / Depth |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `classical` | 1.0000 | 1.0000 | 1.0000 | 100.0% | 1.0000 | 0.0000 | - |
+| `ideal` | 1.0000 | 1.0000 | 1.0000 | 100.0% | 1.0000 | 0.0005 | 1 / 5 |
+| `heron` (CZ) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9994 | 0.0050 | 3 / 23 |
+| `heron_mitigated` (CZ + RO) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9999 | 0.0017 | 3 / 23 |
+| `eagle` (ECR) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9980 | 0.0129 | 3 / 23 |
+| `nisq_heavy` (CZ) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9949 | 0.0405 | 3 / 23 |
+
 ## Status
 
-- [x] Config inspector (`preflight/inspect_config.py`)
-- [x] Leaf layers verified against real `Qwen/Qwen3.5-2B-Base` weights (`TokenEmbedding`, `RMSNorm`, `RMSNormGated`, `SwiGLUMLP`, `RoPE`, `RecurrentGDRule`, `GatedDeltaNet`, `GatedGQA`)
-- [x] `DecoderLayer` & 24-layer `DecoderStack` (all 318 layer tensors load with `strict=True`)
+- [x] Config inspector (`scripts/inspect_config.py`)
+- [x] Leaf layers verified against real `Qwen/Qwen3.5-2B-Base` weights (`TokenEmbedding`, `RMSNorm`, `RMSNormGated`, `SwiGLUMLP`, `RoPE`, `RecurrentGDRule`, `ChunkedGDRule`, `GatedDeltaNet`, `GatedGQA`)
+- [x] `DecoderLayer` & 24-layer `DecoderStack` (all 318 layer tensors load with `strict=True`, gradient checkpointing supported)
 - [x] End-to-end `QQwen3_5` loader & logit parity vs. HuggingFace `Qwen3_5ForCausalLM` (`cos > 0.9999`, exact top-5 match)
 - [x] Apple Silicon **MPS** backend + **`HybridCache`** (`28.28 tok/s`, `4.28×` faster than uncached MPS, identical token IDs on single & left-padded batch generation)
-- [x] In-block **`CayleyUnitaryAdapter`** (`layers (11, 15, 19, 23)`, `12,288` trainable params, step-0 exact identity, `0.45s/step` `AdamW` training on MPS, live 4× `SamplerV2` parity `cos = 0.9988`)
-- [ ] Spam detection dataset training, benchmarking, and evaluation pipeline
+- [x] In-block **`CayleyUnitaryAdapter`** (`layers (11, 15, 19, 23)`, `12,288` trainable params, step-0 exact identity)
+- [x] Full 3-epoch UCI SMS Spam runs (`regular` test F1 `0.9630` / PR-AUC `0.9958`; `cua` test F1 `0.9552` / PR-AUC `0.9929`)
+- [x] Realistic noisy Qiskit Aer `SamplerV2` simulation (`ideal`, `heron`, `eagle`, `nisq_heavy`), native basis-gate decomposition, 2Q readout mitigation, and stratified robustness benchmark (`scripts/eval_quantum.py`)

@@ -3,10 +3,15 @@ import gc
 import json
 import math
 import random
+import sys
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import psutil # type: ignore
 from sklearn.metrics import ( # type: ignore
@@ -595,38 +600,72 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     }
 
     if mode == "cua" and args.eval_quantum:
-        from qiskit_aer import AerSimulator # type: ignore
-        from qiskit_aer.primitives import SamplerV2 # type: ignore
+        from layers.misc import make_noisy_sampler
 
         q_cap = None if args.quantum_eval_samples <= 0 else args.quantum_eval_samples
+        # Build a stratified/balanced subset so Spam and Ham are both represented
+        test_ds = test_loader.dataset
+        if q_cap is not None and q_cap < len(test_ds):
+            if isinstance(test_ds, Subset):
+                base_ds = test_ds.dataset
+                sub_indices = list(range(len(test_ds)))
+                sub_labels = [base_ds.labels[i] for i in test_ds.indices]
+                chosen_local, _ = train_test_split(
+                    sub_indices, train_size=q_cap, stratify=sub_labels, random_state=args.seed
+                )
+                q_sub = Subset(test_ds, chosen_local)
+            else:
+                q_sub = stratified_subset(test_ds, q_cap, seed=args.seed)
+        else:
+            q_sub = test_ds
+
+        q_loader = DataLoader(
+            q_sub,
+            batch_size=args.eval_batch_size,
+            shuffle=False,
+            collate_fn=test_loader.collate_fn,
+            num_workers=0,
+        )
         print(
-            f"Evaluating live SamplerV2 ({args.quantum_shots} shots, "
-            f"samples={q_cap or 'all'})...",
+            f"Evaluating live SamplerV2 (preset={args.quantum_noise_preset}, "
+            f"scale={args.quantum_noise_scale}x, mitigated={args.quantum_readout_mitigation}, "
+            f"shots={args.quantum_shots}, samples={len(q_sub)})...",
             flush=True,
+        )
+        # Classical reference on the exact same stratified subset
+        model.set_quantum_mode(False)
+        _, ref_preds = evaluate(model, q_loader, ham_id, spam_id, class_weights)
+
+        q_cfg = make_noisy_sampler(
+            preset=args.quantum_noise_preset,
+            shots=args.quantum_shots,
+            seed=args.seed,
+            noise_scale=args.quantum_noise_scale,
+            n_qubits=2,
+            optimization_level=1,
+            readout_mitigation=args.quantum_readout_mitigation,
         )
         t_q = time.perf_counter()
         model.set_quantum_mode(
             True,
-            shots=args.quantum_shots,
-            sampler=SamplerV2(seed=args.seed),
-            backend=AerSimulator(),
             quantum_last_token_only=True,
+            **q_cfg["cua_kwargs"],
         )
-        q_metrics, q_preds = evaluate(
-            model, test_loader, ham_id, spam_id, class_weights, max_samples=q_cap
-        )
+        q_metrics, q_preds = evaluate(model, q_loader, ham_id, spam_id, class_weights)
         dt_q = time.perf_counter() - t_q
-        cls_slice = test_preds[: len(q_preds)]
         agreement = (
-            sum(a == b for a, b in zip(cls_slice, q_preds)) / len(q_preds)
+            sum(a == b for a, b in zip(ref_preds, q_preds)) / len(q_preds)
             if q_preds
             else float("nan")
         )
         q_metrics["pred_agreement"] = agreement
         q_metrics["seconds"] = dt_q
+        q_metrics["noise_preset"] = args.quantum_noise_preset
+        q_metrics["noise_scale"] = args.quantum_noise_scale
+        q_metrics["readout_mitigated"] = bool(args.quantum_readout_mitigation)
         result["test_quantum"] = q_metrics
         print(
-            f"Test [cua SamplerV2, {dt_q:.1f}s]: "
+            f"Test [cua SamplerV2 ({args.quantum_noise_preset}), {dt_q:.1f}s]: "
             f"acc={q_metrics['accuracy']:.4f}  f1={q_metrics['f1']:.4f}  "
             f"pr_auc={_fmt_metric(q_metrics['pr_auc'])}  "
             f"classical_agreement={agreement:.2%}",
@@ -669,6 +708,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-quantum", action="store_true")
     parser.add_argument("--quantum-shots", type=int, default=2048)
     parser.add_argument("--quantum-eval-samples", type=int, default=32)
+    parser.add_argument(
+        "--quantum-noise-preset",
+        choices=["ideal", "heron", "eagle", "nisq_heavy"],
+        default="ideal",
+    )
+    parser.add_argument("--quantum-noise-scale", type=float, default=1.0)
+    parser.add_argument("--quantum-readout-mitigation", action="store_true")
     parser.add_argument("--output-dir", type=Path, default=Path("runs"))
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
