@@ -123,6 +123,79 @@ class QQwen3_5(nn.Module):
                     raise AttributeError(f"CayleyUnitaryAdapter has no attribute {k!r}.")
                 setattr(self.quantum_cua, k, v)
 
+    @torch.no_grad()
+    def forward_prefix(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        end_layer: int = 11,
+    ) -> torch.Tensor:
+        """Run embed_tokens and frozen prefix decoder layers [0, end_layer)."""
+        target_device = self.device
+        if input_ids.device != target_device:
+            input_ids = input_ids.to(target_device)
+        if attention_mask is not None and attention_mask.device != target_device:
+            attention_mask = attention_mask.to(target_device)
+
+        hidden_states = self.embed_tokens(input_ids)
+        B, S, _ = hidden_states.shape
+        if attention_mask is None:
+            position_ids = torch.arange(S, device=target_device).unsqueeze(0).expand(B, -1)
+        else:
+            full_pos = (
+                attention_mask.to(device=target_device, dtype=torch.long).cumsum(dim=-1) - 1
+            ).clamp_min(0)
+            position_ids = full_pos[:, -S:]
+
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        return self.decoder(
+            hidden_states,
+            position_embeddings,
+            attention_mask=attention_mask,
+            cache=None,
+            start_layer=0,
+            end_layer=end_layer,
+        )
+
+    def forward_from_layer(
+        self,
+        hidden_states: torch.Tensor,
+        start_layer: int,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Resume forward pass from cached hidden_states at decoder layer ``start_layer``."""
+        target_device = self.device
+        if hidden_states.device != target_device:
+            hidden_states = hidden_states.to(target_device)
+        if attention_mask is not None and attention_mask.device != target_device:
+            attention_mask = attention_mask.to(target_device)
+
+        B, S, _ = hidden_states.shape
+        if position_ids is None:
+            if attention_mask is None:
+                position_ids = torch.arange(S, device=target_device).unsqueeze(0).expand(B, -1)
+            else:
+                full_pos = (
+                    attention_mask.to(device=target_device, dtype=torch.long).cumsum(dim=-1) - 1
+                ).clamp_min(0)
+                position_ids = full_pos[:, -S:]
+        elif position_ids.device != target_device:
+            position_ids = position_ids.to(target_device)
+
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        hidden_states = self.decoder(
+            hidden_states,
+            position_embeddings,
+            attention_mask=attention_mask,
+            cache=None,
+            start_layer=start_layer,
+        )
+        hidden_states = self.norm(hidden_states)
+        last_hidden = _extract_last_token(hidden_states, attention_mask)
+        last_hidden = self.quantum_cua(last_hidden)
+        return self.lm_head(last_hidden)
+
     def forward(
         self,
         input_ids: torch.Tensor,

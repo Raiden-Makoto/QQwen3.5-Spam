@@ -26,7 +26,7 @@ from sklearn.model_selection import train_test_split # type: ignore
 import torch # type: ignore
 import torch.nn as nn # type: ignore
 import torch.nn.functional as F # type: ignore
-from torch.utils.data import DataLoader, Sampler, Subset, WeightedRandomSampler # type: ignore
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset, WeightedRandomSampler # type: ignore
 
 from data import (
     MultiClassTextDataset,
@@ -255,6 +255,223 @@ def configure_mps_memory_limit(max_ram_gb: float) -> None:
         print(f"MPS recommended max memory: {rec_gb:.2f} GB (cap={max_ram_gb:.2f} GB)", flush=True)
 
 
+def _next_power_of_two(n: int, min_val: int, max_val: int) -> int:
+    target = max(min_val, 1)
+    while target < n and target < max_val:
+        target <<= 1
+    return min(target, max_val)
+
+
+class CachedPrefixDataset(Dataset):
+    """Disk-backed read-only bf16 memmap of frozen-prefix hidden states (unpadded per sample)."""
+
+    def __init__(self, bin_path: Path, meta_path: Path):
+        meta = torch.load(meta_path, map_location="cpu")
+        self.bin_path = Path(bin_path)
+        self.meta_path = Path(meta_path)
+        self.offsets: list[int] = list(meta["offsets"])
+        self.lengths: list[int] = list(meta["lengths"])
+        self.labels: list[int] = list(meta["labels"])
+        self.hidden_size: int = int(meta["hidden_size"])
+        self.total_tokens: int = int(meta["total_tokens"])
+        self.fingerprint: dict[str, Any] = dict(meta["fingerprint"])
+        self._memmap: np.memmap | None = None
+
+    def _get_memmap(self) -> np.memmap:
+        if self._memmap is None:
+            self._memmap = np.memmap(
+                self.bin_path,
+                dtype=np.uint16,
+                mode="r",
+                shape=(self.total_tokens, self.hidden_size),
+            )
+        return self._memmap
+
+    def __len__(self) -> int:
+        return len(self.lengths)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        mm = self._get_memmap()
+        start = self.offsets[idx]
+        length = self.lengths[idx]
+        arr = np.array(mm[start : start + length], copy=True)
+        h = torch.from_numpy(arr).view(torch.bfloat16)
+        return {"hidden_states": h, "label": self.labels[idx]}
+
+
+class CachedPrefixCollator:
+    """Left-pad variable-length bf16 cached hidden states to power-of-2 bucket length."""
+
+    def __init__(
+        self,
+        max_length: int = 256,
+        pad_to_power_of_two: bool = True,
+        min_bucket_len: int = 32,
+        padding_side: str = "left",
+    ):
+        if padding_side != "left":
+            raise ValueError(f"CachedPrefixCollator only supports left padding, got {padding_side!r}")
+        self.max_length = max_length
+        self.pad_to_power_of_two = pad_to_power_of_two
+        self.min_bucket_len = min_bucket_len
+
+    def __call__(self, batch: Sequence[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        B = len(batch)
+        max_len = max(item["hidden_states"].shape[0] for item in batch)
+        H = batch[0]["hidden_states"].shape[1]
+        target_len = (
+            _next_power_of_two(max_len, self.min_bucket_len, self.max_length)
+            if self.pad_to_power_of_two
+            else min(max_len, self.max_length)
+        )
+        hidden = torch.zeros((B, target_len, H), dtype=torch.bfloat16)
+        mask = torch.zeros((B, target_len), dtype=torch.long)
+        labels = torch.tensor([item["label"] for item in batch], dtype=torch.long)
+
+        for b, item in enumerate(batch):
+            h = item["hidden_states"]
+            L = h.shape[0]
+            hidden[b, target_len - L :, :] = h
+            mask[b, target_len - L :] = 1
+
+        return {"hidden_states": hidden, "attention_mask": mask, "labels": labels}
+
+
+@torch.no_grad()
+def build_or_load_prefix_cache(
+    model: QQwen3_5,
+    source_loader: DataLoader,
+    split_name: str,
+    start_layer: int,
+    cache_dir: Path,
+    fingerprint: dict[str, Any],
+    batch_size: int,
+    max_ram_gb: float,
+) -> CachedPrefixDataset:
+    """Stream frozen-prefix bf16 hidden states to a disk memmap (or reuse if valid)."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    bin_path = cache_dir / f"{split_name}.bin"
+    meta_path = cache_dir / f"{split_name}.meta.pt"
+
+    if bin_path.exists() and meta_path.exists():
+        meta = torch.load(meta_path, map_location="cpu")
+        if meta.get("fingerprint") == fingerprint:
+            size_mb = bin_path.stat().st_size / (1024**2)
+            print(
+                f"Reusing prefix cache [{split_name}]: {len(meta['lengths'])} samples, "
+                f"{meta['total_tokens']:,} tokens ({size_mb:.1f} MB) <- {bin_path}",
+                flush=True,
+            )
+            return CachedPrefixDataset(bin_path, meta_path)
+
+    print(
+        f"Building prefix cache [{split_name}] (layers 0..{start_layer - 1}, "
+        f"n={len(source_loader.dataset)}, bs={batch_size})...",
+        flush=True,
+    )
+    model.eval()
+    stream_loader = _wrap_bucketed_loader(
+        DataLoader(
+            source_loader.dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            collate_fn=source_loader.collate_fn,
+            num_workers=0,
+        ),
+        shuffle=False,
+        seed=0,
+    )
+
+    tmp_bin = cache_dir / f"{split_name}.bin.tmp"
+    offsets: list[int] = []
+    lengths: list[int] = []
+    labels: list[int] = []
+    total_tokens = 0
+    hidden_size = 0
+    t0 = time.perf_counter()
+
+    with open(tmp_bin, "wb") as f:
+        for batch in stream_loader:
+            input_ids = batch["input_ids"]
+            attention_mask = batch["attention_mask"]
+            batch_labels = batch["labels"].tolist()
+            h_out = model.forward_prefix(
+                input_ids,
+                attention_mask=attention_mask,
+                end_layer=start_layer,
+            )
+            h_cpu = h_out.detach().to(device="cpu", dtype=torch.bfloat16)
+            mask_cpu = attention_mask.to(device="cpu", dtype=torch.bool)
+            hidden_size = int(h_cpu.shape[-1])
+
+            for b in range(h_cpu.shape[0]):
+                valid = h_cpu[b, mask_cpu[b]].contiguous()
+                L = int(valid.shape[0])
+                f.write(valid.view(torch.uint16).numpy().tobytes())
+                offsets.append(total_tokens)
+                lengths.append(L)
+                labels.append(int(batch_labels[b]))
+                total_tokens += L
+
+            rss_gb, mps_gb = get_memory_gb(model.device)
+            if max(rss_gb, mps_gb) > max_ram_gb:
+                raise MemoryError(
+                    f"Memory cap exceeded during prefix cache build: "
+                    f"rss={rss_gb:.2f}GB mps={mps_gb:.2f}GB > {max_ram_gb:.2f}GB"
+                )
+
+    _sync_device(model.device)
+    _empty_device_cache(model.device)
+    tmp_bin.replace(bin_path)
+    torch.save(
+        {
+            "offsets": offsets,
+            "lengths": lengths,
+            "labels": labels,
+            "hidden_size": hidden_size,
+            "total_tokens": total_tokens,
+            "fingerprint": fingerprint,
+        },
+        meta_path,
+    )
+    dt = time.perf_counter() - t0
+    size_mb = bin_path.stat().st_size / (1024**2)
+    print(
+        f"Built prefix cache [{split_name}] in {dt:.1f}s: "
+        f"{len(lengths)} samples, {total_tokens:,} tokens ({size_mb:.1f} MB) -> {bin_path}",
+        flush=True,
+    )
+    return CachedPrefixDataset(bin_path, meta_path)
+
+
+def _wrap_cached_bucketed_loader(
+    dataset: CachedPrefixDataset,
+    batch_size: int,
+    max_length: int,
+    pad_to_power_of_two: bool,
+    shuffle: bool,
+    seed: int,
+) -> DataLoader:
+    batch_sampler = LengthBucketBatchSampler(
+        lengths=dataset.lengths,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        seed=seed,
+    )
+    collator = CachedPrefixCollator(
+        max_length=max_length,
+        pad_to_power_of_two=pad_to_power_of_two,
+        min_bucket_len=32,
+        padding_side="left",
+    )
+    return DataLoader(
+        dataset,
+        batch_sampler=batch_sampler,
+        collate_fn=collator,
+        num_workers=0,
+    )
+
+
 @torch.no_grad()
 def evaluate(
     model: QQwen3_5,
@@ -263,6 +480,7 @@ def evaluate(
     class_names: Sequence[str],
     class_weights: torch.Tensor,
     max_samples: int | None = None,
+    prefix_start_layer: int | None = None,
 ) -> tuple[dict[str, Any], list[int]]:
     """Evaluate C-way verbalizer classification metrics and return (metrics, preds)."""
     model.eval()
@@ -276,21 +494,28 @@ def evaluate(
     total_seen = 0
 
     for batch in loader:
-        input_ids = batch["input_ids"]
+        use_cached = "hidden_states" in batch
         attention_mask = batch["attention_mask"]
         labels = batch["labels"]
+        primary = batch["hidden_states"] if use_cached else batch["input_ids"]
 
         if max_samples is not None and max_samples > 0:
             remaining = max_samples - total_seen
             if remaining <= 0:
                 break
-            if input_ids.shape[0] > remaining:
-                input_ids = input_ids[:remaining]
+            if primary.shape[0] > remaining:
+                primary = primary[:remaining]
                 attention_mask = attention_mask[:remaining]
                 labels = labels[:remaining]
 
         labels_dev = labels.to(device)
-        logits = model(input_ids, attention_mask=attention_mask)
+        if use_cached:
+            assert prefix_start_layer is not None
+            logits = model.forward_from_layer(
+                primary, start_layer=prefix_start_layer, attention_mask=attention_mask
+            )
+        else:
+            logits = model(primary, attention_mask=attention_mask)
         class_logits = logits[:, tok_ids].float()
         loss = F.cross_entropy(class_logits, labels_dev, weight=class_weights, reduction="sum")
         probs = F.softmax(class_logits, dim=-1)
@@ -424,6 +649,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         f"RUN MODE: {mode.upper()}  |  layers={args.cua_layers}  |  epochs={args.epochs}  |  "
         f"bs={args.batch_size}x{args.grad_accum}  |  max_len={args.max_length}  |  "
         f"ckpt={not args.no_grad_checkpointing}  |  pow2={not args.no_pow2_buckets}  |  "
+        f"cache_prefix={args.cache_prefix}  |  empty_cache_every={args.empty_cache_every}  |  "
         f"max_ram={args.max_ram_gb:.2f}GB  |  lr={args.lr}",
         flush=True,
     )
@@ -524,17 +750,75 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         else (Path("runs/phishing_v2") if args.dataset == "phishing_v2" else Path("runs"))
     )
 
+    prefix_start_layer: int | None = None
+    first_grad_layer = model.decoder.first_trainable_layer()
+    if args.cache_prefix and first_grad_layer > 0 and not args.balanced_sampling:
+        prefix_start_layer = first_grad_layer
+        cache_dir = output_dir / "prefix_cache"
+        base_fp = {
+            "dataset": args.dataset,
+            "start_layer": prefix_start_layer,
+            "max_length": args.max_length,
+            "seed": args.seed,
+            "balanced_subset": bool(args.balanced_subset),
+        }
+        train_cache = build_or_load_prefix_cache(
+            model=model,
+            source_loader=train_loader,
+            split_name="train",
+            start_layer=prefix_start_layer,
+            cache_dir=cache_dir,
+            fingerprint={**base_fp, "split": "train", "n_samples": len(train_loader.dataset)},
+            batch_size=args.eval_batch_size,
+            max_ram_gb=args.max_ram_gb,
+        )
+        val_cache = build_or_load_prefix_cache(
+            model=model,
+            source_loader=val_loader,
+            split_name="val",
+            start_layer=prefix_start_layer,
+            cache_dir=cache_dir,
+            fingerprint={**base_fp, "split": "val", "n_samples": len(val_loader.dataset)},
+            batch_size=args.eval_batch_size,
+            max_ram_gb=args.max_ram_gb,
+        )
+        train_loader = _wrap_cached_bucketed_loader(
+            train_cache,
+            batch_size=args.batch_size,
+            max_length=args.max_length,
+            pad_to_power_of_two=not args.no_pow2_buckets,
+            shuffle=True,
+            seed=args.seed,
+        )
+        val_loader = _wrap_cached_bucketed_loader(
+            val_cache,
+            batch_size=args.eval_batch_size,
+            max_length=args.max_length,
+            pad_to_power_of_two=not args.no_pow2_buckets,
+            shuffle=False,
+            seed=args.seed,
+        )
+    elif args.cache_prefix and args.balanced_sampling:
+        print("Warning: --cache-prefix is skipped when --balanced-sampling is enabled.", flush=True)
+
     num_batches = len(train_loader)
     steps_per_epoch = math.ceil(num_batches / args.grad_accum)
     print(
         f"Data [{args.dataset}, {num_classes} classes]: train={len(train_loader.dataset)} "
         f"({num_batches} batches, {steps_per_epoch} opt steps/ep)  "
         f"val={len(val_loader.dataset)}  test={len(test_loader.dataset)}  "
-        f"label_token_ids={label_token_ids}",
+        f"label_token_ids={label_token_ids}  prefix_cache_layer={prefix_start_layer}",
         flush=True,
     )
 
-    zero_shot_val, _ = evaluate(model, val_loader, label_token_ids, class_names, class_weights)
+    zero_shot_val, _ = evaluate(
+        model,
+        val_loader,
+        label_token_ids,
+        class_names,
+        class_weights,
+        prefix_start_layer=prefix_start_layer,
+    )
     print(
         f"Epoch 0 (zero-shot val): loss={zero_shot_val['loss']:.4f}  "
         f"acc={zero_shot_val['accuracy']:.4f}  f1={zero_shot_val['f1']:.4f}  "
@@ -557,6 +841,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     best_epoch = 0
     history: list[dict[str, Any]] = []
 
+    opt_step = 0
     for epoch in range(1, args.epochs + 1):
         model.train()
         t_ep = time.perf_counter()
@@ -569,7 +854,17 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             window_size = min(args.grad_accum, num_batches - window_start)
             is_window_end = (step_idx + 1 == window_start + window_size)
 
-            logits = model(batch["input_ids"], attention_mask=batch["attention_mask"])
+            if "hidden_states" in batch:
+                assert prefix_start_layer is not None
+                batch_shape = tuple(batch["hidden_states"].shape[:2])
+                logits = model.forward_from_layer(
+                    batch["hidden_states"],
+                    start_layer=prefix_start_layer,
+                    attention_mask=batch["attention_mask"],
+                )
+            else:
+                batch_shape = tuple(batch["input_ids"].shape)
+                logits = model(batch["input_ids"], attention_mask=batch["attention_mask"])
             class_logits = logits[:, label_token_ids].float()
             labels = batch["labels"].to(model.device)
             loss = F.cross_entropy(class_logits, labels, weight=class_weights)
@@ -586,7 +881,9 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-                _empty_device_cache(model.device)
+                opt_step += 1
+                if args.empty_cache_every > 0 and opt_step % args.empty_cache_every == 0:
+                    _empty_device_cache(model.device)
 
             running_loss += loss_val * labels.shape[0]
             seen += labels.shape[0]
@@ -606,7 +903,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
                 eta_min = (num_batches - step_num) * sec_per_step / 60.0
                 print(
                     f"  [ep {epoch}] step {step_num:3d}/{num_batches} "
-                    f"shape={tuple(batch['input_ids'].shape)} | "
+                    f"shape={batch_shape} | "
                     f"loss={running_loss / max(seen, 1):.4f} | "
                     f"{sec_per_step:.2f}s/step | eta={eta_min:.1f}m | "
                     f"rss={rss_gb:.2f}GB mps={mps_gb:.2f}GB",
@@ -616,7 +913,14 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         _sync_device(model.device)
         _empty_device_cache(model.device)
         train_loss = running_loss / max(seen, 1)
-        val_metrics, _ = evaluate(model, val_loader, label_token_ids, class_names, class_weights)
+        val_metrics, _ = evaluate(
+            model,
+            val_loader,
+            label_token_ids,
+            class_names,
+            class_weights,
+            prefix_start_layer=prefix_start_layer,
+        )
         dt_ep = time.perf_counter() - t_ep
 
         score = (val_metrics["f1"], -val_metrics["loss"])
@@ -796,6 +1100,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-ram-gb", type=float, default=13.5)
     parser.add_argument("--no-grad-checkpointing", action="store_true")
     parser.add_argument("--no-pow2-buckets", action="store_true")
+    parser.add_argument("--cache-prefix", action="store_true")
+    parser.add_argument("--empty-cache-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--balanced-subset", action="store_true")
     parser.add_argument("--balanced-sampling", action="store_true")

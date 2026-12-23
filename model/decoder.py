@@ -162,13 +162,29 @@ class DecoderStack(nn.Module):
         """Enable or disable activation checkpointing across decoder layers during training."""
         self.gradient_checkpointing = bool(enabled)
 
+    def first_trainable_layer(self) -> int:
+        """Return the index of the first decoder layer with trainable parameters."""
+        for i, lyr in enumerate(self.layers):
+            if any(p.requires_grad for p in lyr.parameters()):
+                return i
+        return len(self.layers)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         cache: Any = None,
+        start_layer: int = 0,
+        end_layer: int | None = None,
     ) -> torch.Tensor:
+        num_layers = len(self.layers)
+        resolved_end = num_layers if end_layer is None else end_layer
+        if not (0 <= start_layer <= resolved_end <= num_layers):
+            raise ValueError(
+                f"Invalid layer slice [{start_layer}, {resolved_end}) for {num_layers} layers."
+            )
+
         seq_len = hidden_states.shape[1]
         past_len = cache.get_seq_length() if cache is not None else 0
 
@@ -189,15 +205,16 @@ class DecoderStack(nn.Module):
         use_ckpt = self.gradient_checkpointing and self.training and cache is None
         if use_ckpt:
             if hidden_states.requires_grad:
-                first_grad_layer = 0
+                first_grad_layer = start_layer
             else:
-                first_grad_layer = len(self.layers)
-                for i, lyr in enumerate(self.layers):
-                    if any(p.requires_grad for p in lyr.parameters()):
+                first_grad_layer = resolved_end
+                for i in range(start_layer, resolved_end):
+                    if any(p.requires_grad for p in self.layers[i].parameters()):
                         first_grad_layer = i
                         break
             cos, sin = position_embeddings
-            for idx, layer in enumerate(self.layers):
+            for idx in range(start_layer, resolved_end):
+                layer = self.layers[idx]
                 if idx < first_grad_layer:
                     with torch.no_grad():
                         hidden_states = layer(
@@ -227,7 +244,8 @@ class DecoderStack(nn.Module):
 
                     hidden_states = checkpoint(_layer_fn, hidden_states, cos, sin, use_reentrant=False)
         else:
-            for idx, layer in enumerate(self.layers):
+            for idx in range(start_layer, resolved_end):
+                layer = self.layers[idx]
                 hidden_states = layer(
                     hidden_states,
                     position_embeddings,
