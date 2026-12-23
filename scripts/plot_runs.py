@@ -88,7 +88,17 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
     fig, axes = plt.subplots(2, 2, figsize=(13, 8.8), dpi=200)
     ax_loss, ax_f1, ax_auc, ax_acc = axes.ravel()
 
+    first_data = next(iter(runs.values()))
+    dataset = first_data.get("dataset", "sms_spam")
+    num_classes = int(first_data.get("num_classes", 2))
+    ds_title = (
+        "Phishing Email & URL Detection (4-Class)"
+        if dataset == "phishing_v2"
+        else "UCI SMS Spam"
+    )
+
     max_epoch = 1
+    all_acc_vals: list[float] = []
     for i, (mode, data) in enumerate(runs.items()):
         color = _mode_color(mode, i)
         label = _mode_label(mode, data.get("trainable_params"))
@@ -107,6 +117,7 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
         val_pr = [zs["pr_auc"]] + [h["val"]["pr_auc"] for h in hist]
         val_roc = [zs["roc_auc"]] + [h["val"]["roc_auc"] for h in hist]
         val_acc = [zs["accuracy"]] + [h["val"]["accuracy"] for h in hist]
+        all_acc_vals.extend(v for v in val_acc if v == v)
 
         # (0, 0) Loss
         ax_loss.plot(epochs, val_loss, marker="o", linewidth=2.2, color=color, label=f"{label} val")
@@ -144,9 +155,10 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
         ax_acc.plot(epochs, val_acc, marker="o", linewidth=2.2, color=color, label=label)
         _annotate_points(ax_acc, epochs, val_acc, color, dy=9 if i == 0 else -10, va="bottom" if i == 0 else "top")
 
+    f1_ylabel = "Macro F1 Score" if num_classes > 2 else "F1 Score (Spam)"
     for ax, title, ylabel in [
         (ax_loss, "Loss vs. Epoch", "Weighted Cross-Entropy Loss"),
-        (ax_f1, "Validation F1 vs. Epoch", "F1 Score (Spam)"),
+        (ax_f1, "Validation F1 vs. Epoch", f1_ylabel),
         (ax_auc, "Validation PR-AUC & ROC-AUC", "AUC Score"),
         (ax_acc, "Validation Accuracy vs. Epoch", "Accuracy"),
     ]:
@@ -160,7 +172,8 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
     ax_loss.set_ylim(bottom=-0.08, top=max(ax_loss.get_ylim()[1] * 1.14, 0.2))
     ax_f1.set_ylim(-0.14, 1.12)
     ax_auc.set_ylim(-0.04, 1.12)
-    ax_acc.set_ylim(0.80, 1.03)
+    min_acc = min(all_acc_vals) if all_acc_vals else 0.0
+    ax_acc.set_ylim(max(0.0, min_acc - 0.08), 1.03)
 
     ax_loss.legend(fontsize=8.5, loc="upper right")
     ax_f1.legend(fontsize=8.5, loc="lower right")
@@ -168,7 +181,7 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
     ax_acc.legend(fontsize=8.5, loc="lower right")
 
     fig.suptitle(
-        "QQwen3.5-2B-Base — UCI SMS Spam Training Curves",
+        f"QQwen3.5-2B-Base — {ds_title} Training Curves",
         fontsize=15,
         fontweight="bold",
         y=0.98,
@@ -180,11 +193,21 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
 
 def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     n_cms = len(runs)
-    width_ratios = [2.35] + [1.15] * n_cms
+    first_data = next(iter(runs.values()))
+    dataset = first_data.get("dataset", "sms_spam")
+    num_classes = int(first_data.get("num_classes", 2))
+    short_names = list(first_data.get("short_class_names", ["Ham", "Spam"]))
+    ds_title = (
+        "Phishing Email & URL Detection (4-Class)"
+        if dataset == "phishing_v2"
+        else "UCI SMS Spam"
+    )
+
+    width_ratios = [2.25] + [1.45 if num_classes > 2 else 1.15] * n_cms
     fig, axes = plt.subplots(
         1,
         1 + n_cms,
-        figsize=(6.8 + 4.3 * n_cms, 5.6),
+        figsize=(6.8 + (5.2 if num_classes > 2 else 4.3) * n_cms, 5.8 if num_classes > 2 else 5.6),
         dpi=200,
         gridspec_kw={"width_ratios": width_ratios},
     )
@@ -198,7 +221,6 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     metric_labels = ["Accuracy", "Precision", "Recall", "F1", "ROC-AUC", "PR-AUC"]
 
     bar_entries: list[tuple[str, dict[str, float], str]] = []
-    first_data = next(iter(runs.values()))
     bar_entries.append(("Zero-Shot (val)", first_data["zero_shot_val"], ZEROSHOT_COLOR))
 
     quantum_note = None
@@ -260,17 +282,26 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     # Confusion matrices
     for ax_cm, (mode, data) in zip(cm_axes, runs.items()):
         t = data["test"]
-        cm = np.array([
-            [int(t["tn"]), int(t["fp"])],
-            [int(t["fn"]), int(t["tp"])],
-        ])
+        if "confusion_matrix" in t:
+            cm = np.asarray(t["confusion_matrix"], dtype=np.int64)
+        else:
+            cm = np.array([
+                [int(t["tn"]), int(t["fp"])],
+                [int(t["fn"]), int(t["tp"])],
+            ])
+        c_dim = cm.shape[0]
         row_sums = np.maximum(cm.sum(axis=1, keepdims=True), 1)
         pct = cm / row_sums * 100.0
         annot = np.array([
-            [f"{cm[r, c]}\n({pct[r, c]:.1f}%)" for c in range(2)]
-            for r in range(2)
+            [f"{cm[r, c]}\n({pct[r, c]:.1f}%)" for c in range(c_dim)]
+            for r in range(c_dim)
         ])
         cmap = "Blues" if mode == "regular" else "Purples"
+        tick_labels = (
+            short_names
+            if len(short_names) == c_dim
+            else [f"C{idx}" for idx in range(c_dim)]
+        )
         sns.heatmap(
             pct,
             annot=annot,
@@ -281,9 +312,9 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
             cbar=False,
             linewidths=1.2,
             linecolor="white",
-            annot_kws={"fontsize": 11, "fontweight": "bold"},
-            xticklabels=["Pred Ham", "Pred Spam"],
-            yticklabels=["True Ham", "True Spam"],
+            annot_kws={"fontsize": 8.5 if c_dim > 2 else 11, "fontweight": "bold"},
+            xticklabels=[f"Pred\n{lbl}" if c_dim > 2 else f"Pred {lbl}" for lbl in tick_labels],
+            yticklabels=[f"True {lbl}" for lbl in tick_labels],
             ax=ax_cm,
         )
         n_test = int(t["samples"])
@@ -294,10 +325,11 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
             fontweight="bold",
             pad=10,
         )
-        ax_cm.tick_params(axis="both", labelsize=9.5)
+        ax_cm.tick_params(axis="x", labelsize=8.5 if c_dim > 2 else 9.5, rotation=20 if c_dim > 2 else 0)
+        ax_cm.tick_params(axis="y", labelsize=8.5 if c_dim > 2 else 9.5, rotation=0)
 
     fig.suptitle(
-        "QQwen3.5-2B-Base — UCI SMS Spam Test Summary",
+        f"QQwen3.5-2B-Base — {ds_title} Test Summary",
         fontsize=14,
         fontweight="bold",
         y=0.98,

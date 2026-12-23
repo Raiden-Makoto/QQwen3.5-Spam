@@ -29,7 +29,12 @@ import torch  # type: ignore
 import torch.nn.functional as F  # type: ignore
 from torch.utils.data import DataLoader, Subset  # type: ignore
 
-from data import SMSSpamDataset, build_sms_spam_dataloaders
+from data import (
+    MultiClassTextDataset,
+    SMSSpamDataset,
+    build_phishing_v2_dataloaders,
+    build_sms_spam_dataloaders,
+)
 from layers.misc import HARDWARE_PRESETS, make_noisy_sampler
 from model import QQwen3_5
 
@@ -94,30 +99,41 @@ def _configure_mps_memory_limit(max_ram_gb: float) -> None:
 
 
 def select_eval_subset(
-    dataset: SMSSpamDataset,
+    dataset: SMSSpamDataset | MultiClassTextDataset,
     n_samples: int,
+    num_classes: int,
     sampling: str,
     seed: int,
 ) -> Subset:
-    """Select a reproducible balanced (50/50) or stratified subset from dataset."""
+    """Select a reproducible balanced (equal per class) or stratified subset from dataset."""
     total = len(dataset)
     if n_samples <= 0 or n_samples >= total:
         return Subset(dataset, list(range(total)))
 
     if sampling == "balanced":
         rng = random.Random(seed)
-        ham_idxs = [i for i, y in enumerate(dataset.labels) if y == 0]
-        spam_idxs = [i for i, y in enumerate(dataset.labels) if y == 1]
-        n_ham = min(n_samples // 2, len(ham_idxs))
-        n_spam = min(n_samples - n_ham, len(spam_idxs))
-        # Top up if one class ran short
-        if n_ham + n_spam < n_samples:
-            extra = n_samples - (n_ham + n_spam)
-            if len(ham_idxs) - n_ham >= extra:
-                n_ham += extra
-            else:
-                n_spam = min(len(spam_idxs), n_spam + extra)
-        chosen = rng.sample(ham_idxs, n_ham) + rng.sample(spam_idxs, n_spam)
+        by_class: list[list[int]] = [[] for _ in range(num_classes)]
+        for i, y in enumerate(dataset.labels):
+            by_class[y].append(i)
+
+        quotas = [n_samples // num_classes] * num_classes
+        rem = n_samples - sum(quotas)
+        for c in range(rem):
+            quotas[c] += 1
+
+        chosen: list[int] = []
+        leftovers: list[int] = []
+        for c in range(num_classes):
+            pool = list(by_class[c])
+            rng.shuffle(pool)
+            take = min(quotas[c], len(pool))
+            chosen.extend(pool[:take])
+            leftovers.extend(pool[take:])
+
+        if len(chosen) < n_samples and leftovers:
+            rng.shuffle(leftovers)
+            chosen.extend(leftovers[: n_samples - len(chosen)])
+
         rng.shuffle(chosen)
         return Subset(dataset, chosen)
 
@@ -154,17 +170,18 @@ def parse_regime(regime: str) -> tuple[str, bool]:
 def run_eval_pass(
     model: QQwen3_5,
     loader: DataLoader,
-    ham_id: int,
-    spam_id: int,
+    label_token_ids: list[int],
+    class_names: list[str],
     class_weights: torch.Tensor,
     max_ram_gb: float,
 ) -> dict[str, Any]:
     model.eval()
     device = model.device
+    num_classes = len(label_token_ids)
     all_labels: list[int] = []
     all_preds: list[int] = []
-    all_probs: list[float] = []
-    all_pair_logits: list[list[float]] = []
+    all_probs: list[list[float]] = []
+    all_class_logits: list[list[float]] = []
     total_loss = 0.0
     total_seen = 0
 
@@ -176,17 +193,17 @@ def run_eval_pass(
         labels_dev = labels.to(device)
 
         logits = model(input_ids, attention_mask=attention_mask)
-        pair_logits = logits[:, [ham_id, spam_id]].float()
-        loss = F.cross_entropy(pair_logits, labels_dev, weight=class_weights, reduction="sum")
-        probs = F.softmax(pair_logits, dim=-1)[:, 1]
-        preds = pair_logits.argmax(dim=-1)
+        class_logits = logits[:, label_token_ids].float()
+        loss = F.cross_entropy(class_logits, labels_dev, weight=class_weights, reduction="sum")
+        probs = F.softmax(class_logits, dim=-1)
+        preds = class_logits.argmax(dim=-1)
 
         total_loss += loss.item()
         total_seen += labels.shape[0]
         all_labels.extend(labels.tolist())
         all_preds.extend(preds.cpu().tolist())
         all_probs.extend(probs.cpu().tolist())
-        all_pair_logits.extend(pair_logits.cpu().tolist())
+        all_class_logits.extend(class_logits.cpu().tolist())
 
         rss_gb, mps_gb = _get_memory_gb(device)
         if max(rss_gb, mps_gb) > max_ram_gb:
@@ -198,18 +215,38 @@ def run_eval_pass(
     seconds = time.perf_counter() - t0
     rss_gb, mps_gb = _get_memory_gb(device)
 
-    acc = float(accuracy_score(all_labels, all_preds))
-    prec, rec, f1, _ = precision_recall_fscore_support(
-        all_labels, all_preds, average="binary", pos_label=1, zero_division=0
-    )
-    if len(set(all_labels)) > 1:
-        roc_auc = float(roc_auc_score(all_labels, all_probs))
-        pr_auc = float(average_precision_score(all_labels, all_probs))
-    else:
-        roc_auc = float("nan")
-        pr_auc = float("nan")
+    y_true = np.asarray(all_labels, dtype=np.int64)
+    y_pred = np.asarray(all_preds, dtype=np.int64)
+    y_prob = np.asarray(all_probs, dtype=np.float64)
+    present_classes = set(all_labels)
 
-    tn, fp, fn, tp = (int(v) for v in confusion_matrix(all_labels, all_preds, labels=[0, 1]).ravel())
+    acc = float(accuracy_score(y_true, y_pred))
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(num_classes)))
+
+    if num_classes == 2:
+        prec, rec, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="binary", pos_label=1, zero_division=0
+        )
+        if len(present_classes) == 2:
+            roc_auc = float(roc_auc_score(y_true, y_prob[:, 1]))
+            pr_auc = float(average_precision_score(y_true, y_prob[:, 1]))
+        else:
+            roc_auc = float("nan")
+            pr_auc = float("nan")
+        tn, fp, fn, tp = (int(v) for v in cm.ravel())
+        extra_binary: dict[str, int] = {"tn": tn, "fp": fp, "fn": fn, "tp": tp}
+    else:
+        prec, rec, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="macro", zero_division=0
+        )
+        if len(present_classes) == num_classes:
+            y_onehot = np.eye(num_classes, dtype=np.int64)[y_true]
+            roc_auc = float(roc_auc_score(y_onehot, y_prob, average="macro", multi_class="ovr"))
+            pr_auc = float(average_precision_score(y_onehot, y_prob, average="macro"))
+        else:
+            roc_auc = float("nan")
+            pr_auc = float("nan")
+        extra_binary = {}
 
     return {
         "metrics": {
@@ -221,15 +258,13 @@ def run_eval_pass(
             "f1": float(f1),
             "roc_auc": roc_auc,
             "pr_auc": pr_auc,
-            "tn": tn,
-            "fp": fp,
-            "fn": fn,
-            "tp": tp,
+            "confusion_matrix": cm.tolist(),
+            **extra_binary,
         },
         "labels": all_labels,
         "preds": all_preds,
         "probs": all_probs,
-        "pair_logits": all_pair_logits,
+        "class_logits": all_class_logits,
         "seconds": seconds,
         "rss_gb": rss_gb,
         "mps_gb": mps_gb,
@@ -248,8 +283,8 @@ def _compute_fidelity(
         else float("nan")
     )
 
-    ref_logits = np.asarray(ref["pair_logits"], dtype=np.float64)
-    cur_logits = np.asarray(cur["pair_logits"], dtype=np.float64)
+    ref_logits = np.asarray(ref["class_logits"], dtype=np.float64)
+    cur_logits = np.asarray(cur["class_logits"], dtype=np.float64)
     ref_norms = np.linalg.norm(ref_logits, axis=-1)
     cur_norms = np.linalg.norm(cur_logits, axis=-1)
     denom = ref_norms * cur_norms
@@ -264,12 +299,17 @@ def _compute_fidelity(
     ref_probs = np.asarray(ref["probs"], dtype=np.float64)
     cur_probs = np.asarray(cur["probs"], dtype=np.float64)
     abs_err = np.abs(cur_probs - ref_probs)
+    prob_mae = float(np.mean(abs_err))
+    prob_max_err = float(np.max(abs_err))
 
     return {
         "pred_agreement": float(agreement),
         "logit_cosine_sim": cos,
-        "spam_prob_mae": float(np.mean(abs_err)),
-        "spam_prob_max_err": float(np.max(abs_err)),
+        "prob_mae": prob_mae,
+        "prob_max_err": prob_max_err,
+        # Backwards-compatible aliases
+        "spam_prob_mae": prob_mae,
+        "spam_prob_max_err": prob_max_err,
     }
 
 
@@ -296,6 +336,7 @@ def print_summary_table(payload: dict[str, Any]) -> None:
             gate_str = f"{cs['sample_2q_gates']}/{cs['sample_depth']}"
         else:
             gate_str = "-"
+        mae_val = fid.get("prob_mae", fid.get("spam_prob_mae", float("nan")))
         print(
             f"{name:<22} "
             f"{_fmt(m['accuracy']):>6} "
@@ -305,7 +346,7 @@ def print_summary_table(payload: dict[str, Any]) -> None:
             f"{_fmt(m['pr_auc']):>7} "
             f"{fid['pred_agreement']:>6.1%} "
             f"{_fmt(fid['logit_cosine_sim']):>7} "
-            f"{_fmt(fid['spam_prob_mae']):>8} "
+            f"{_fmt(mae_val):>8} "
             f"{gate_str:>8} "
             f"{entry['seconds']:>6.1f}s",
             flush=True,
@@ -330,8 +371,20 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     f1 = [payload["regimes"][r]["metrics"]["f1"] for r in regimes]
     pr_auc = [payload["regimes"][r]["metrics"]["pr_auc"] for r in regimes]
     agree = [payload["regimes"][r]["fidelity"]["pred_agreement"] for r in regimes]
-    prob_mae = [payload["regimes"][r]["fidelity"]["spam_prob_mae"] for r in regimes]
+    prob_mae = [
+        payload["regimes"][r]["fidelity"].get(
+            "prob_mae", payload["regimes"][r]["fidelity"].get("spam_prob_mae", 0.0)
+        )
+        for r in regimes
+    ]
     cos_sim = [payload["regimes"][r]["fidelity"]["logit_cosine_sim"] for r in regimes]
+    meta = payload["meta"]
+    num_classes = int(meta.get("num_classes", 2))
+    ds_name = (
+        "Phishing Email & URL (4-Class)"
+        if meta.get("dataset") == "phishing_v2"
+        else "UCI SMS Spam"
+    )
 
     fig, (ax1, ax2) = plt.subplots(
         1,
@@ -385,10 +438,18 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
         else:
             bar_colors.append("#7C3AED")
 
-    mae_bars = ax2.bar(x, prob_mae, width=0.58, color=bar_colors, alpha=0.88, edgecolor="white", linewidth=0.8, label="Spam Prob MAE (lower = closer)")
+    mae_label = (
+        "Class Prob MAE (lower = closer)"
+        if num_classes > 2
+        else "Spam Prob MAE (lower = closer)"
+    )
+    mae_bars = ax2.bar(x, prob_mae, width=0.58, color=bar_colors, alpha=0.88, edgecolor="white", linewidth=0.8, label=mae_label)
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, fontsize=8.5)
-    ax2.set_ylabel("Spam Probability MAE vs. Classical", color="#1F2937")
+    ax2.set_ylabel(
+        "Class Probability MAE vs. Classical" if num_classes > 2 else "Spam Probability MAE vs. Classical",
+        color="#1F2937",
+    )
     mae_top = max(max(prob_mae) * 1.38, 0.05)
     ax2.set_ylim(0.0, mae_top)
     ax2.grid(axis="x", visible=False)
@@ -428,10 +489,9 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     )
     ax2.set_title("B. Quantum Noise Drift vs. Exact Classical", fontweight="bold", pad=10)
 
-    meta = payload["meta"]
     fig.suptitle(
-        f"Qwen3.5-2B + In-Block CUA {meta['cua_layers']} — Realistic Noisy Aer SamplerV2 Robustness "
-        f"(n={meta['samples']} {meta['sampling']} test SMS, {meta['shots']} shots, scale={meta['noise_scale']}×)",
+        f"Qwen3.5-2B + In-Block CUA {meta['cua_layers']} — {ds_name} Noisy Aer SamplerV2 "
+        f"(n={meta['samples']} {meta['sampling']}, {meta['shots']} shots, scale={meta['noise_scale']}×)",
         fontsize=11.8,
         fontweight="bold",
         y=0.99,
@@ -448,6 +508,7 @@ def parse_args() -> argparse.Namespace:
         description="Benchmark trained Qwen3.5 + CUA across realistic noisy Aer QPU presets."
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("runs/cua/best_trainable.pt"))
+    parser.add_argument("--dataset", choices=["sms_spam", "phishing_v2"], default=None)
     parser.add_argument(
         "--presets",
         nargs="+",
@@ -459,7 +520,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--samples", type=int, default=32)
     parser.add_argument("--sampling", choices=["balanced", "stratified"], default="balanced")
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--max-length", type=int, default=128)
+    parser.add_argument("--max-length", type=int, default=None)
     parser.add_argument("--max-ram-gb", type=float, default=13.5)
     parser.add_argument("--optimization-level", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
@@ -493,7 +554,17 @@ def main() -> None:
 
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     cua_layers = tuple(ckpt["cua_layers"])
-    print(f"Loading checkpoint {args.checkpoint} (cua_layers={list(cua_layers)}, best_epoch={ckpt.get('best_epoch')})", flush=True)
+    dataset_name = args.dataset or ckpt.get("dataset", "sms_spam")
+    max_length = (
+        args.max_length
+        if args.max_length is not None
+        else int(ckpt.get("max_length", 256 if dataset_name == "phishing_v2" else 128))
+    )
+    print(
+        f"Loading checkpoint {args.checkpoint} (dataset={dataset_name}, "
+        f"cua_layers={list(cua_layers)}, best_epoch={ckpt.get('best_epoch')}, max_length={max_length})",
+        flush=True,
+    )
 
     t_load = time.perf_counter()
     model = QQwen3_5.from_pretrained(
@@ -519,25 +590,37 @@ def main() -> None:
         flush=True,
     )
 
-    bundle = build_sms_spam_dataloaders(
-        model.tokenizer,
-        batch_size=args.batch_size,
-        eval_batch_size=args.batch_size,
-        max_length=args.max_length,
-        seed=args.seed,
-        pad_to_power_of_two=True,
-    )
-    ham_id = bundle["ham_token_id"]
-    spam_id = bundle["spam_token_id"]
+    if dataset_name == "phishing_v2":
+        bundle = build_phishing_v2_dataloaders(
+            model.tokenizer,
+            batch_size=args.batch_size,
+            eval_batch_size=args.batch_size,
+            max_length=max_length,
+            seed=args.seed,
+            pad_to_power_of_two=True,
+        )
+    else:
+        bundle = build_sms_spam_dataloaders(
+            model.tokenizer,
+            batch_size=args.batch_size,
+            eval_batch_size=args.batch_size,
+            max_length=max_length,
+            seed=args.seed,
+            pad_to_power_of_two=True,
+        )
+    label_token_ids: list[int] = list(bundle["label_token_ids"])
+    class_names: list[str] = list(bundle["class_names"])
+    num_classes = int(bundle["num_classes"])
     class_weights = bundle["class_weights"].to(model.device)
 
-    test_ds: SMSSpamDataset = bundle["test"].dataset
-    subset = select_eval_subset(test_ds, args.samples, args.sampling, args.seed)
+    test_ds = bundle["test"].dataset
+    subset = select_eval_subset(test_ds, args.samples, num_classes, args.sampling, args.seed)
     sub_labels = [test_ds.labels[i] for i in subset.indices]
-    n_spam = sum(sub_labels)
-    n_ham = len(sub_labels) - n_spam
+    class_counts = {
+        class_names[c]: sum(1 for y in sub_labels if y == c) for c in range(num_classes)
+    }
     print(
-        f"Eval subset: n={len(subset)} ({args.sampling}, ham={n_ham}, spam={n_spam}, "
+        f"Eval subset [{dataset_name}]: n={len(subset)} ({args.sampling}, counts={class_counts}, "
         f"seed={args.seed}, batch_size={args.batch_size})",
         flush=True,
     )
@@ -557,7 +640,9 @@ def main() -> None:
         print(f"\n--- Evaluating regime: {regime_name} ---", flush=True)
         if regime_name == "classical":
             model.set_quantum_mode(False)
-            raw = run_eval_pass(model, eval_loader, ham_id, spam_id, class_weights, args.max_ram_gb)
+            raw = run_eval_pass(
+                model, eval_loader, label_token_ids, class_names, class_weights, args.max_ram_gb
+            )
             classical_ref = raw
             fidelity = _compute_fidelity(classical_ref, raw)
             circuit_stats = None
@@ -578,7 +663,9 @@ def main() -> None:
                 quantum_last_token_only=True,
                 **q_cfg["cua_kwargs"],
             )
-            raw = run_eval_pass(model, eval_loader, ham_id, spam_id, class_weights, args.max_ram_gb)
+            raw = run_eval_pass(
+                model, eval_loader, label_token_ids, class_names, class_weights, args.max_ram_gb
+            )
             assert classical_ref is not None
             fidelity = _compute_fidelity(classical_ref, raw)
             cua_mods = model.decoder.cua_modules()
@@ -601,7 +688,7 @@ def main() -> None:
         print(
             f"[{regime_name}] acc={m['accuracy']:.4f} f1={m['f1']:.4f} pr_auc={_fmt(m['pr_auc'])} | "
             f"agree={fidelity['pred_agreement']:.2%} cos={fidelity['logit_cosine_sim']:.5f} "
-            f"prob_mae={fidelity['spam_prob_mae']:.4f} | {raw['seconds']:.1f}s "
+            f"prob_mae={fidelity['prob_mae']:.4f} | {raw['seconds']:.1f}s "
             f"(rss={raw['rss_gb']:.2f}GB mps={raw['mps_gb']:.2f}GB)",
             flush=True,
         )
@@ -615,18 +702,20 @@ def main() -> None:
     payload: dict[str, Any] = {
         "meta": {
             "checkpoint": str(args.checkpoint),
+            "dataset": dataset_name,
+            "num_classes": num_classes,
+            "class_names": class_names,
+            "class_counts": class_counts,
             "cua_layers": list(cua_layers),
             "best_epoch": ckpt.get("best_epoch"),
             "samples": len(subset),
-            "ham_count": n_ham,
-            "spam_count": n_spam,
             "sampling": args.sampling,
             "shots": args.shots,
             "calib_shots": args.calib_shots,
             "noise_scale": args.noise_scale,
             "optimization_level": args.optimization_level,
             "seed": args.seed,
-            "max_length": args.max_length,
+            "max_length": max_length,
         },
         "regimes": results_map,
     }

@@ -332,11 +332,16 @@ def build_sms_spam_dataloaders(
     )
 
     return {
+        "dataset": "sms_spam",
         "train": train_loader,
         "val": val_loader,
         "test": test_loader,
         "ham_token_id": ham_token_id,
         "spam_token_id": spam_token_id,
+        "label_token_ids": [ham_token_id, spam_token_id],
+        "class_names": ["ham", "spam"],
+        "short_class_names": ["Ham", "Spam"],
+        "num_classes": 2,
         "class_weights": class_weights,
         "stats": {
             "train": _split_stats(train_rec),

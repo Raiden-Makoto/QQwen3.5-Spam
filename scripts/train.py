@@ -13,6 +13,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import numpy as np # type: ignore
 import psutil # type: ignore
 from sklearn.metrics import ( # type: ignore
     accuracy_score,
@@ -27,7 +28,12 @@ import torch.nn as nn # type: ignore
 import torch.nn.functional as F # type: ignore
 from torch.utils.data import DataLoader, Sampler, Subset, WeightedRandomSampler # type: ignore
 
-from data import SMSSpamDataset, build_sms_spam_dataloaders
+from data import (
+    MultiClassTextDataset,
+    SMSSpamDataset,
+    build_phishing_v2_dataloaders,
+    build_sms_spam_dataloaders,
+)
 from model import DEFAULT_CUA_LAYERS, QQwen3_5
 
 
@@ -86,7 +92,7 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         yield from batches
 
 
-def _dataset_prompt_lengths(dataset: SMSSpamDataset | Subset) -> list[int]:
+def _dataset_prompt_lengths(dataset: SMSSpamDataset | MultiClassTextDataset | Subset) -> list[int]:
     if isinstance(dataset, Subset):
         base = dataset.dataset
         return [len(base.texts[i]) for i in dataset.indices]
@@ -253,17 +259,19 @@ def configure_mps_memory_limit(max_ram_gb: float) -> None:
 def evaluate(
     model: QQwen3_5,
     loader: DataLoader,
-    ham_id: int,
-    spam_id: int,
+    label_token_ids: Sequence[int],
+    class_names: Sequence[str],
     class_weights: torch.Tensor,
     max_samples: int | None = None,
-) -> tuple[dict[str, float], list[int]]:
-    """Evaluate 2-way verbalizer classification metrics and return (metrics, preds)."""
+) -> tuple[dict[str, Any], list[int]]:
+    """Evaluate C-way verbalizer classification metrics and return (metrics, preds)."""
     model.eval()
     device = model.device
+    tok_ids = list(label_token_ids)
+    num_classes = len(tok_ids)
     all_labels: list[int] = []
     all_preds: list[int] = []
-    all_probs: list[float] = []
+    all_probs: list[list[float]] = []
     total_loss = 0.0
     total_seen = 0
 
@@ -283,10 +291,10 @@ def evaluate(
 
         labels_dev = labels.to(device)
         logits = model(input_ids, attention_mask=attention_mask)
-        pair_logits = logits[:, [ham_id, spam_id]].float()
-        loss = F.cross_entropy(pair_logits, labels_dev, weight=class_weights, reduction="sum")
-        probs = F.softmax(pair_logits, dim=-1)[:, 1]
-        preds = pair_logits.argmax(dim=-1)
+        class_logits = logits[:, tok_ids].float()
+        loss = F.cross_entropy(class_logits, labels_dev, weight=class_weights, reduction="sum")
+        probs = F.softmax(class_logits, dim=-1)
+        preds = class_logits.argmax(dim=-1)
 
         total_loss += loss.item()
         total_seen += labels.shape[0]
@@ -295,33 +303,75 @@ def evaluate(
         all_probs.extend(probs.cpu().tolist())
 
     _sync_device(device)
-    acc = float(accuracy_score(all_labels, all_preds))
-    prec, rec, f1, _ = precision_recall_fscore_support(
-        all_labels, all_preds, average="binary", pos_label=1, zero_division=0
+    y_true = np.asarray(all_labels, dtype=np.int64)
+    y_pred = np.asarray(all_preds, dtype=np.int64)
+    y_prob = np.asarray(all_probs, dtype=np.float64)
+    present_classes = set(all_labels)
+
+    acc = float(accuracy_score(y_true, y_pred))
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(num_classes)))
+    _, _, per_cls_f1_arr, _ = precision_recall_fscore_support(
+        y_true,
+        y_pred,
+        labels=list(range(num_classes)),
+        average=None,
+        zero_division=0,
     )
-    if len(set(all_labels)) > 1:
-        roc_auc = float(roc_auc_score(all_labels, all_probs))
-        pr_auc = float(average_precision_score(all_labels, all_probs))
+    per_class_f1 = {
+        class_names[c]: float(per_cls_f1_arr[c]) for c in range(num_classes)
+    }
+
+    if num_classes == 2:
+        prec, rec, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="binary", pos_label=1, zero_division=0
+        )
+        _, _, f1_weighted, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="weighted", zero_division=0
+        )
+        if len(present_classes) == 2:
+            roc_auc = float(roc_auc_score(y_true, y_prob[:, 1]))
+            pr_auc = float(average_precision_score(y_true, y_prob[:, 1]))
+        else:
+            roc_auc = float("nan")
+            pr_auc = float("nan")
+        tn, fp, fn, tp = (int(v) for v in cm.ravel())
+        extra_binary: dict[str, float] = {
+            "tn": float(tn),
+            "fp": float(fp),
+            "fn": float(fn),
+            "tp": float(tp),
+        }
     else:
-        roc_auc = float("nan")
-        pr_auc = float("nan")
+        prec, rec, f1, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="macro", zero_division=0
+        )
+        _, _, f1_weighted, _ = precision_recall_fscore_support(
+            y_true, y_pred, average="weighted", zero_division=0
+        )
+        if len(present_classes) == num_classes:
+            y_onehot = np.eye(num_classes, dtype=np.int64)[y_true]
+            roc_auc = float(
+                roc_auc_score(y_onehot, y_prob, average="macro", multi_class="ovr")
+            )
+            pr_auc = float(average_precision_score(y_onehot, y_prob, average="macro"))
+        else:
+            roc_auc = float("nan")
+            pr_auc = float("nan")
+        extra_binary = {}
 
-    cm = confusion_matrix(all_labels, all_preds, labels=[0, 1])
-    tn, fp, fn, tp = (int(v) for v in cm.ravel())
-
-    metrics = {
+    metrics: dict[str, Any] = {
         "samples": float(total_seen),
         "loss": total_loss / max(total_seen, 1),
         "accuracy": acc,
         "precision": float(prec),
         "recall": float(rec),
         "f1": float(f1),
+        "f1_weighted": float(f1_weighted),
         "roc_auc": roc_auc,
         "pr_auc": pr_auc,
-        "tn": float(tn),
-        "fp": float(fp),
-        "fn": float(fn),
-        "tp": float(tp),
+        "per_class_f1": per_class_f1,
+        "confusion_matrix": cm.tolist(),
+        **extra_binary,
     }
     return metrics, all_preds
 
@@ -411,49 +461,80 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         trainable_desc = f"float32 RMSNorms ({len(trainable_names)} tensors)"
     print(f"Trainable: {trainable_count:,} params ({trainable_desc})", flush=True)
 
-    bundle = build_sms_spam_dataloaders(
-        model.tokenizer,
-        batch_size=args.batch_size,
-        eval_batch_size=args.eval_batch_size,
-        max_length=args.max_length,
-        seed=args.seed,
-        balanced_sampling=args.balanced_sampling,
-        pad_to_power_of_two=not args.no_pow2_buckets,
-    )
-    ham_id = bundle["ham_token_id"]
-    spam_id = bundle["spam_token_id"]
-    class_weights = bundle["class_weights"].to(model.device)
+    if args.dataset == "phishing_v2":
+        bundle = build_phishing_v2_dataloaders(
+            model.tokenizer,
+            batch_size=args.batch_size,
+            eval_batch_size=args.eval_batch_size,
+            max_length=args.max_length,
+            seed=args.seed,
+            max_train_samples=args.max_train_samples,
+            max_val_samples=args.max_eval_samples,
+            max_test_samples=args.max_eval_samples,
+            balanced_subset=args.balanced_subset,
+            balanced_sampling=args.balanced_sampling,
+            pad_to_power_of_two=not args.no_pow2_buckets,
+        )
+        train_loader = (
+            bundle["train"]
+            if args.balanced_sampling
+            else _wrap_bucketed_loader(bundle["train"], shuffle=True, seed=args.seed)
+        )
+        val_loader = _wrap_bucketed_loader(bundle["val"], shuffle=False, seed=args.seed)
+        test_loader = _wrap_bucketed_loader(bundle["test"], shuffle=False, seed=args.seed)
+    else:
+        bundle = build_sms_spam_dataloaders(
+            model.tokenizer,
+            batch_size=args.batch_size,
+            eval_batch_size=args.eval_batch_size,
+            max_length=args.max_length,
+            seed=args.seed,
+            balanced_sampling=args.balanced_sampling,
+            pad_to_power_of_two=not args.no_pow2_buckets,
+        )
+        train_loader = _maybe_subset_loader(
+            bundle["train"],
+            args.max_train_samples,
+            seed=args.seed,
+            shuffle=True,
+            balanced=args.balanced_sampling,
+            class_weights=bundle["class_weights"],
+        )
+        val_loader = _maybe_subset_loader(
+            bundle["val"],
+            args.max_eval_samples,
+            seed=args.seed,
+            shuffle=False,
+        )
+        test_loader = _maybe_subset_loader(
+            bundle["test"],
+            args.max_eval_samples,
+            seed=args.seed,
+            shuffle=False,
+        )
 
-    train_loader = _maybe_subset_loader(
-        bundle["train"],
-        args.max_train_samples,
-        seed=args.seed,
-        shuffle=True,
-        balanced=args.balanced_sampling,
-        class_weights=bundle["class_weights"],
+    label_token_ids: list[int] = list(bundle["label_token_ids"])
+    class_names: list[str] = list(bundle["class_names"])
+    short_class_names: list[str] = list(bundle["short_class_names"])
+    num_classes: int = int(bundle["num_classes"])
+    class_weights = bundle["class_weights"].to(model.device)
+    output_dir = (
+        args.output_dir
+        if args.output_dir is not None
+        else (Path("runs/phishing_v2") if args.dataset == "phishing_v2" else Path("runs"))
     )
-    val_loader = _maybe_subset_loader(
-        bundle["val"],
-        args.max_eval_samples,
-        seed=args.seed,
-        shuffle=False,
-    )
-    test_loader = _maybe_subset_loader(
-        bundle["test"],
-        args.max_eval_samples,
-        seed=args.seed,
-        shuffle=False,
-    )
+
     num_batches = len(train_loader)
     steps_per_epoch = math.ceil(num_batches / args.grad_accum)
     print(
-        f"Data: train={len(train_loader.dataset)} ({num_batches} batches, "
-        f"{steps_per_epoch} opt steps/ep)  val={len(val_loader.dataset)}  "
-        f"test={len(test_loader.dataset)}  ham_id={ham_id}  spam_id={spam_id}",
+        f"Data [{args.dataset}, {num_classes} classes]: train={len(train_loader.dataset)} "
+        f"({num_batches} batches, {steps_per_epoch} opt steps/ep)  "
+        f"val={len(val_loader.dataset)}  test={len(test_loader.dataset)}  "
+        f"label_token_ids={label_token_ids}",
         flush=True,
     )
 
-    zero_shot_val, _ = evaluate(model, val_loader, ham_id, spam_id, class_weights)
+    zero_shot_val, _ = evaluate(model, val_loader, label_token_ids, class_names, class_weights)
     print(
         f"Epoch 0 (zero-shot val): loss={zero_shot_val['loss']:.4f}  "
         f"acc={zero_shot_val['accuracy']:.4f}  f1={zero_shot_val['f1']:.4f}  "
@@ -489,16 +570,16 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             is_window_end = (step_idx + 1 == window_start + window_size)
 
             logits = model(batch["input_ids"], attention_mask=batch["attention_mask"])
-            pair_logits = logits[:, [ham_id, spam_id]].float()
+            class_logits = logits[:, label_token_ids].float()
             labels = batch["labels"].to(model.device)
-            loss = F.cross_entropy(pair_logits, labels, weight=class_weights)
+            loss = F.cross_entropy(class_logits, labels, weight=class_weights)
             loss_val = loss.item()
             if not math.isfinite(loss_val):
                 raise RuntimeError(
                     f"Non-finite loss encountered in {mode} epoch {epoch} step {step_idx + 1}: {loss_val}"
                 )
             (loss / window_size).backward()
-            del logits, pair_logits, loss
+            del logits, class_logits, loss
 
             if is_window_end:
                 torch.nn.utils.clip_grad_norm_(trainable_params, 1.0)
@@ -535,7 +616,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         _sync_device(model.device)
         _empty_device_cache(model.device)
         train_loss = running_loss / max(seen, 1)
-        val_metrics, _ = evaluate(model, val_loader, ham_id, spam_id, class_weights)
+        val_metrics, _ = evaluate(model, val_loader, label_token_ids, class_names, class_weights)
         dt_ep = time.perf_counter() - t_ep
 
         score = (val_metrics["f1"], -val_metrics["loss"])
@@ -565,12 +646,18 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     # Restore best trainable weights & save lightweight checkpoint
     model.load_state_dict(best_state, strict=False)
-    run_dir = args.output_dir / mode
+    run_dir = output_dir / mode
     run_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = run_dir / "best_trainable.pt"
     torch.save(
         {
             "mode": mode,
+            "dataset": args.dataset,
+            "num_classes": num_classes,
+            "class_names": class_names,
+            "short_class_names": short_class_names,
+            "label_token_ids": label_token_ids,
+            "max_length": args.max_length,
             "cua_layers": list(args.cua_layers),
             "best_epoch": best_epoch,
             "state_dict": best_state,
@@ -578,7 +665,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         ckpt_path,
     )
 
-    test_metrics, test_preds = evaluate(model, test_loader, ham_id, spam_id, class_weights)
+    test_metrics, test_preds = evaluate(model, test_loader, label_token_ids, class_names, class_weights)
     print(
         f"Test [{mode}, best epoch {best_epoch}]: "
         f"loss={test_metrics['loss']:.4f}  acc={test_metrics['accuracy']:.4f}  "
@@ -590,6 +677,12 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     result: dict[str, Any] = {
         "mode": mode,
+        "dataset": args.dataset,
+        "num_classes": num_classes,
+        "class_names": class_names,
+        "short_class_names": short_class_names,
+        "label_token_ids": label_token_ids,
+        "max_length": args.max_length,
         "cua_layers": list(args.cua_layers),
         "trainable_params": trainable_count,
         "best_epoch": best_epoch,
@@ -603,7 +696,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         from layers.misc import make_noisy_sampler
 
         q_cap = None if args.quantum_eval_samples <= 0 else args.quantum_eval_samples
-        # Build a stratified/balanced subset so Spam and Ham are both represented
+        # Build a stratified subset so all classes are represented
         test_ds = test_loader.dataset
         if q_cap is not None and q_cap < len(test_ds):
             if isinstance(test_ds, Subset):
@@ -634,7 +727,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         )
         # Classical reference on the exact same stratified subset
         model.set_quantum_mode(False)
-        _, ref_preds = evaluate(model, q_loader, ham_id, spam_id, class_weights)
+        _, ref_preds = evaluate(model, q_loader, label_token_ids, class_names, class_weights)
 
         q_cfg = make_noisy_sampler(
             preset=args.quantum_noise_preset,
@@ -651,7 +744,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             quantum_last_token_only=True,
             **q_cfg["cua_kwargs"],
         )
-        q_metrics, q_preds = evaluate(model, q_loader, ham_id, spam_id, class_weights)
+        q_metrics, q_preds = evaluate(model, q_loader, label_token_ids, class_names, class_weights)
         dt_q = time.perf_counter() - t_q
         agreement = (
             sum(a == b for a, b in zip(ref_preds, q_preds)) / len(q_preds)
@@ -686,7 +779,10 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train & compare regular Qwen3.5 vs Qwen3.5 + in-block CUAs on UCI SMS Spam."
+        description="Train & compare regular Qwen3.5 vs Qwen3.5 + in-block CUAs."
+    )
+    parser.add_argument(
+        "--dataset", choices=["sms_spam", "phishing_v2"], default="phishing_v2"
     )
     parser.add_argument("--mode", choices=["regular", "cua", "both"], default="both")
     parser.add_argument("--cua-layers", type=int, nargs="+", default=list(DEFAULT_CUA_LAYERS))
@@ -696,11 +792,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--eval-batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=5e-3)
     parser.add_argument("--weight-decay", type=float, default=0.0)
-    parser.add_argument("--max-length", type=int, default=128)
+    parser.add_argument("--max-length", type=int, default=256)
     parser.add_argument("--max-ram-gb", type=float, default=13.5)
     parser.add_argument("--no-grad-checkpointing", action="store_true")
     parser.add_argument("--no-pow2-buckets", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--balanced-subset", action="store_true")
     parser.add_argument("--balanced-sampling", action="store_true")
     parser.add_argument("--max-train-samples", type=int, default=None)
     parser.add_argument("--max-eval-samples", type=int, default=None)
@@ -715,7 +812,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--quantum-noise-scale", type=float, default=1.0)
     parser.add_argument("--quantum-readout-mitigation", action="store_true")
-    parser.add_argument("--output-dir", type=Path, default=Path("runs"))
+    parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
 
