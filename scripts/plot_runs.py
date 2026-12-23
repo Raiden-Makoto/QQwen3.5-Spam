@@ -184,7 +184,7 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     fig, axes = plt.subplots(
         1,
         1 + n_cms,
-        figsize=(6.4 + 4.3 * n_cms, 5.2),
+        figsize=(6.8 + 4.3 * n_cms, 5.6),
         dpi=200,
         gridspec_kw={"width_ratios": width_ratios},
     )
@@ -201,11 +201,23 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     first_data = next(iter(runs.values()))
     bar_entries.append(("Zero-Shot (val)", first_data["zero_shot_val"], ZEROSHOT_COLOR))
 
+    quantum_note = None
     for i, (mode, data) in enumerate(runs.items()):
         bar_entries.append((f"{MODE_DISPLAY.get(mode, mode.upper())} (test)", data["test"], _mode_color(mode, i)))
         if "test_quantum" in data:
-            q_label = f"{MODE_DISPLAY.get(mode, mode.upper())} SamplerV2"
-            bar_entries.append((q_label, data["test_quantum"], QUANTUM_COLOR))
+            q = data["test_quantum"]
+            n_q_pos = int(q.get("tp", 0) + q.get("fn", 0))
+            n_q = int(q.get("samples", 0))
+            agree = q.get("pred_agreement", float("nan"))
+            if n_q_pos > 0 and n_q == int(data["test"]["samples"]):
+                q_label = f"{MODE_DISPLAY.get(mode, mode.upper())} SamplerV2"
+                bar_entries.append((q_label, q, QUANTUM_COLOR))
+            else:
+                quantum_note = (
+                    f"Note: {MODE_DISPLAY.get(mode, mode.upper())} live SamplerV2 subset "
+                    f"(n={n_q}, {n_q_pos} spam) achieved acc={q['accuracy']:.3f} and "
+                    f"{agree:.1%} agreement with classical predictions."
+                )
 
     x = np.arange(len(metric_keys))
     n_groups = len(bar_entries)
@@ -237,7 +249,13 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     ax_bar.set_ylabel("Score")
     ax_bar.set_ylim(0.0, 1.16)
     ax_bar.grid(axis="y", alpha=0.4)
-    ax_bar.legend(fontsize=8.5, loc="lower center", bbox_to_anchor=(0.5, -0.22), ncol=min(n_groups, 3), frameon=False)
+    ax_bar.legend(
+        fontsize=8.5,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.14),
+        ncol=min(n_groups, 3),
+        frameon=False,
+    )
 
     # Confusion matrices
     for ax_cm, (mode, data) in zip(cm_axes, runs.items()):
@@ -284,7 +302,10 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
         fontweight="bold",
         y=0.98,
     )
-    fig.tight_layout(rect=(0, 0.05, 1, 0.93))
+    if quantum_note:
+        fig.text(0.5, 0.015, quantum_note, ha="center", fontsize=8.8, color="#065F46", style="italic")
+
+    fig.tight_layout(rect=(0, 0.07 if quantum_note else 0.03, 1, 0.92))
     fig.savefig(out_path, dpi=200)
     plt.close(fig)
 
