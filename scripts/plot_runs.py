@@ -65,31 +65,6 @@ def load_runs(runs_dir: Path, modes: list[str] | None = None) -> dict[str, dict[
     return {k: discovered[k] for k in ordered_keys}
 
 
-def _annotate_points(
-    ax: plt.Axes,
-    xs: list[int],
-    ys: list[float],
-    color: str,
-    dy: float = 0.0,
-    va: str = "bottom",
-) -> None:
-    for x, y in zip(xs, ys):
-        if y != y:  # NaN
-            continue
-        ax.annotate(
-            f"{y:.3f}",
-            (x, y),
-            textcoords="offset points",
-            xytext=(0, dy),
-            ha="center",
-            va=va,
-            fontsize=8,
-            color=color,
-            fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82),
-        )
-
-
 def _annotate_ranked_curves(
     ax: plt.Axes,
     series: list[tuple[list[int], list[float], str]],
