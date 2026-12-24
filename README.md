@@ -31,6 +31,7 @@ Each `CayleyUnitaryAdapter` (`layers/misc/cua.py`) splits the 2,048-D hidden sta
 $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \odot \operatorname{sgn}(x_n)$$
 
 - **Classical training path (`use_quantum=False`):** exact PyTorch math in `float32` (trains all 512 blocks in milliseconds with standard autograd).
+- **Differentiable Heron noise-aware training (NAT):** `set_classical_noise("heron", shots=2048)` injects an analytical differentiable 2-qubit channel (1Q/2Q depolarizing + `T1` amplitude damping + asymmetric readout confusion + finite-shot jitter in `train()` mode; `cos_sim=0.99983` vs. live Qiskit Aer `heron`).
 - **Quantum inference path (`use_quantum=True`):** builds `float64` `SO(4)` blocks, prepares amplitudes via pure unitary `prepare_state`, executes all 512 2-qubit circuits in one batched raw Qiskit `SamplerV2` run, and reconstructs `sqrt(p) * ||x_n|| * sgn(x_n)`.
 - **Realistic QPU noise simulation (`layers/misc/quantum_noise.py`):** superconducting hardware presets (`ideal`, `heron`, `eagle`, `nisq_heavy`) with native basis-gate decomposition (`rz`/`sx`/`x`/`cz` or `rz`/`sx`/`x`/`ecr`), 1Q/2Q depolarizing errors, `T1`/`T2` thermal relaxation decoherence, asymmetric readout errors, `noise_scale` sweeps, and 2-qubit confusion-matrix readout error mitigation.
 - **`quantum_last_token_only=True`:** optional fast prefill mode that runs classical math on prefix tokens and live `SamplerV2` on the decision token (and on every `S == 1` cached decode step).
@@ -40,7 +41,8 @@ $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \
 ```text
 .
 ├── data/
-│   └── sms_spam.py             # Deduplicated UCI SMS Spam dataset & power-of-2 bucketed dataloaders
+│   ├── phishing_v2.py          # v2 4-class PhishingEmailDetectionv2.0 loader (zero-leakage dedup)
+│   └── sms_spam.py             # v1 binary UCI SMS Spam dataset & power-of-2 bucketed dataloaders
 ├── layers/
 │   ├── activation/
 │   │   └── swiglu.py           # SwiGLUMLP (gate_proj, up_proj, down_proj with silu)
@@ -49,22 +51,22 @@ $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \
 │   │   ├── rope.py             # partial 1D RoPE (64/256 dims), rotate_half, apply_rotary_pos_emb
 │   │   └── utilities.py        # L2 norm, RecurrentGDRule & ChunkedGDRule (WY/UT parallel scan)
 │   └── misc/
-│       ├── cua.py              # CayleyUnitaryAdapter (PyTorch Cayley + raw Qiskit SamplerV2)
-│       ├── quantum_noise.py    # Superconducting QPU noise presets & 2Q readout mitigation
+│       ├── cua.py              # CayleyUnitaryAdapter (PyTorch Cayley, NAT, & raw Qiskit SamplerV2)
+│       ├── quantum_noise.py    # Superconducting QPU presets, differentiable NAT channel & RO mitigation
 │       ├── rmsnorm.py          # RMSNorm (zero-centered 1 + weight) & RMSNormGated
 │       └── tokenization.py     # AutoTokenizer wrapper & TokenEmbedding
 ├── model/
 │   ├── cache.py                # HybridCache (KV + conv1d + recurrent state cache)
-│   ├── decoder.py              # DecoderLayer (with mlp_cua, grad ckpt) & DecoderStack (layers.0..23)
+│   ├── decoder.py              # DecoderLayer (with mlp_cua) & DecoderStack (sliceable prefix exec)
 │   └── qwen35.py               # QQwen3_5, MPS/CUDA/CPU auto-device, generate(), safetensors loader
 ├── runs/
-│   ├── sms_spam/               # v1 binary UCI SMS Spam results (plots + JSON tracked)
-│   └── phishing_v2/            # v2 4-class phishing email/URL results (plots + JSON tracked)
+│   ├── sms_spam/               # v1 binary UCI SMS Spam results (regular, cua, plots + JSON tracked)
+│   └── phishing_v2/            # v2 4-class results (regular, cua, cua_heron, plots + JSON tracked)
 ├── scripts/
 │   ├── eval_quantum.py         # Stratified noisy-vs-ideal SamplerV2 benchmark & robustness plot
 │   ├── inspect_config.py       # Inspect qwen35-config.json (shapes, blocks, param counts)
-│   ├── plot_runs.py            # Training curves & test summary plots
-│   └── train.py                # Regular vs CUA training loop (RAM-capped, checkpointed, bucketed)
+│   ├── plot_runs.py            # Multi-model training curves & C×C confusion matrix plots
+│   └── train.py                # Regular / CUA / Heron-NAT training (prefix cache, RAM cap, buckets)
 ├── qwen35-config.json          # Local copy of Qwen/Qwen3.5-2B-Base config.json
 └── requirements.txt
 ```
@@ -79,15 +81,26 @@ python3 scripts/inspect_config.py --vision         # include vision tower breakd
 python3 scripts/inspect_config.py --expand-layers  # print all 24 layers individually
 ```
 
-Train regular vs. CUA models and benchmark the trained CUA checkpoint across realistic noisy Aer QPU presets:
+Train `regular`, ideal `cua`, and Heron noise-aware `cua_heron` on `phishing_v2` (with fast frozen-prefix caching, no checkpointing, and reduced MPS cache emptying — `>2×` faster wall-clock while staying under `12 GB`):
 
 ```bash
-# Train both baselines (3 epochs, MPS RAM capped at 13.5 GB)
-.venv/bin/python scripts/train.py --mode both --epochs 3 --max-ram-gb 13.5
+# Train regular baseline or ideal CUA (5,000 balanced train / 1,000 val / 1,000 test, 3 epochs)
+caffeinate -i .venv/bin/python scripts/train.py \
+  --dataset phishing_v2 --mode cua --epochs 3 \
+  --max-train-samples 5000 --max-eval-samples 1000 --balanced-subset \
+  --batch-size 4 --grad-accum 4 --max-length 256 --lr 5e-3 --max-ram-gb 12.0 \
+  --no-grad-checkpointing --cache-prefix --empty-cache-every 50
+
+# Train Heron noise-aware CUA (reuses runs/phishing_v2/prefix_cache/)
+caffeinate -i .venv/bin/python scripts/train.py \
+  --dataset phishing_v2 --mode cua --train-noise-preset heron --train-noise-shots 2048 \
+  --epochs 3 --max-train-samples 5000 --max-eval-samples 1000 --balanced-subset \
+  --batch-size 4 --grad-accum 4 --max-length 256 --lr 5e-3 --max-ram-gb 12.0 \
+  --no-grad-checkpointing --cache-prefix --empty-cache-every 50
 
 # Evaluate trained CUA checkpoint under realistic superconducting QPU noise
-.venv/bin/python scripts/eval_quantum.py \
-  --checkpoint runs/sms_spam/cua/best_trainable.pt \
+caffeinate -i .venv/bin/python scripts/eval_quantum.py \
+  --checkpoint runs/phishing_v2/cua_heron/best_trainable.pt \
   --presets classical ideal heron heron_mitigated eagle nisq_heavy \
   --shots 2048 --samples 32 --sampling balanced
 ```
@@ -110,9 +123,40 @@ with torch.no_grad():
     logits = model(enc["input_ids"])  # (1, 248320)
 ```
 
-## Realistic Noisy Quantum Benchmark (v1: UCI SMS Spam)
+## Results: v2 — Phishing Email & URL Detection (4-Class)
 
-Evaluated on the trained `runs/sms_spam/cua/best_trainable.pt` checkpoint (`n=32` balanced test messages: 16 Ham / 16 Spam, `2048` shots, `quantum_last_token_only=True`, `seed=42`):
+Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` unique rows; zero cross-split leakage; `5,000` balanced train: `1,250`/class, `1,000` balanced val, `1,000` balanced test, `max_length=256`, `seed=42`, `12 GB` RAM cap). All three models selected epoch `2` by validation Macro F1:
+
+| Model / Eval | Params | Runtime | Test Loss | Acc | Macro F1 | ROC-AUC | PR-AUC |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| Zero-Shot *(val)* | 0 | — | 1.1823 | 0.4870 | 0.4506 | 0.7987 | 0.5403 |
+| `regular` *(RMSNorms)* | 18,432 | 1h59m39s | 0.1803 | 0.9330 | 0.9329 | 0.9907 | 0.9725 |
+| `cua` *(ideal-trained)* | 12,288 | 53m34s | 0.2550 | 0.8940 | 0.8929 | 0.9817 | 0.9490 |
+| `cua_heron` *(under Heron NAT channel)* | 12,288 | 50m14s | 0.2733 | 0.8860 | 0.8844 | 0.9799 | 0.9440 |
+| `cua_heron` *(noiseless eval)* | 12,288 | — | **0.2491** | 0.8900 | 0.8888 | — | **0.9506** |
+
+> **Speedup:** Disabling gradient checkpointing (`bs=4`), caching frozen layers `0..10` to disk (`bf16` memmap, bit-exact `0.000000e+00` forward/backward parity), and emptying MPS cache every 50 steps cut 3-epoch runtime by **`>2×`** (`1h59m` → `50–53m`, `1.76×` faster per epoch) while staying well under `12 GB` (`mps ≤ 8.32 GB`, `rss ≤ 1.88 GB`).
+
+![v2 Training Curves](runs/phishing_v2/plots/training_curves.png)
+![v2 Test Summary](runs/phishing_v2/plots/test_summary.png)
+
+### Live Qiskit Aer `SamplerV2` Noisy Evaluation (`n=32` balanced = `8`/class, `2048` shots, `seed=42`)
+
+| Regime | `cua` Acc / F1 | `cua` PR-AUC | `cua` ProbMAE | `cua_heron` Acc / F1 | `cua_heron` PR-AUC | `cua_heron` ProbMAE |
+| --- | :---: | ---: | ---: | :---: | ---: | ---: |
+| `classical` | 0.8750 / 0.8715 | 0.9709 | 0.0000 | **0.9062 / 0.9028** | **0.9734** | 0.0000 |
+| `ideal` (`1×2Q, d=5`) | 0.8750 / 0.8715 | 0.9709 | 0.0020 | **0.9375 / 0.9365** | **0.9734** | 0.0020 |
+| `heron` (`3×CZ`) | 0.8750 / 0.8715 | 0.9647 | 0.0092 | **0.9062 / 0.9051** | **0.9761** | 0.0118 |
+| `heron_mitigated` (`3×CZ + RO`) | 0.8750 / 0.8715 | 0.9709 | 0.0033 | **0.9375 / 0.9365** | **0.9761** | 0.0061 |
+| `eagle` (`3×ECR`) | 0.8750 / 0.8715 | 0.9696 | 0.0176 | **0.9062 / 0.9051** | **0.9709** | 0.0192 |
+| `nisq_heavy` (`3×CZ`) | 0.8750 / 0.8715 | 0.9593 | 0.0384 | **0.9062 / 0.9051** | **0.9709** | **0.0358** |
+
+![v2 Noisy Robustness — Ideal CUA](runs/phishing_v2/plots/quantum_noise_robustness_cua.png)
+![v2 Noisy Robustness — Heron NAT CUA](runs/phishing_v2/plots/quantum_noise_robustness_cua_heron.png)
+
+## Results: v1 — UCI SMS Spam (Binary Archive)
+
+Evaluated on deduplicated `SMSSpamCollection` (`4,136` train / `517` val / `518` test, `3` epochs): `regular` achieved test F1 `0.9630` / PR-AUC `0.9958`; `cua` achieved test F1 `0.9552` / PR-AUC `0.9929`. Live Aer `SamplerV2` robustness on `runs/sms_spam/cua/best_trainable.pt` (`n=32` balanced, `2048` shots, `seed=42`):
 
 | Regime | Acc | F1 | PR-AUC | Classical Agree | Logit Cos Sim | Spam Prob MAE | 2Q / Depth |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -123,14 +167,17 @@ Evaluated on the trained `runs/sms_spam/cua/best_trainable.pt` checkpoint (`n=32
 | `eagle` (ECR) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9980 | 0.0129 | 3 / 23 |
 | `nisq_heavy` (CZ) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9949 | 0.0405 | 3 / 23 |
 
+See `runs/sms_spam/plots/` for v1 training curves, test summary, and noise-robustness plots.
+
 ## Status
 
 - [x] Config inspector (`scripts/inspect_config.py`)
 - [x] Leaf layers verified against real `Qwen/Qwen3.5-2B-Base` weights (`TokenEmbedding`, `RMSNorm`, `RMSNormGated`, `SwiGLUMLP`, `RoPE`, `RecurrentGDRule`, `ChunkedGDRule`, `GatedDeltaNet`, `GatedGQA`)
-- [x] `DecoderLayer` & 24-layer `DecoderStack` (all 318 layer tensors load with `strict=True`, gradient checkpointing supported)
+- [x] `DecoderLayer` & 24-layer `DecoderStack` (all 318 layer tensors load with `strict=True`, gradient checkpointing & sliceable prefix execution)
 - [x] End-to-end `QQwen3_5` loader & logit parity vs. HuggingFace `Qwen3_5ForCausalLM` (`cos > 0.9999`, exact top-5 match)
-- [x] Apple Silicon **MPS** backend + **`HybridCache`** (`28.28 tok/s`, `4.28×` faster than uncached MPS, identical token IDs on single & left-padded batch generation)
+- [x] Apple Silicon **MPS** backend + **`HybridCache`** (`28.28 tok/s`, `4.28×` faster than uncached MPS) + frozen-prefix `bf16` disk caching (`>2×` faster training, bit-exact `0.0` parity)
 - [x] In-block **`CayleyUnitaryAdapter`** (`layers (11, 15, 19, 23)`, `12,288` trainable params, step-0 exact identity)
-- [x] v1 UCI SMS Spam 3-epoch runs (`runs/sms_spam/`: `regular` F1 `0.9630` / PR-AUC `0.9958`; `cua` F1 `0.9552` / PR-AUC `0.9929`)
-- [x] v2 4-class Phishing Email & URL 3-epoch runs (`runs/phishing_v2/`: `regular` Macro F1 `0.9329` / PR-AUC `0.9725`; `cua` Macro F1 `0.8929` / PR-AUC `0.9490`)
-- [x] Realistic noisy Qiskit Aer `SamplerV2` simulation (`ideal`, `heron`, `eagle`, `nisq_heavy`), native basis-gate decomposition, 2Q readout mitigation, and stratified robustness benchmark (`scripts/eval_quantum.py`)
+- [x] v1 UCI SMS Spam 3-epoch runs (`runs/sms_spam/`) & noisy Aer evaluation
+- [x] v2 4-class Phishing Email & URL 3-epoch runs (`runs/phishing_v2/`: `regular`, `cua`, `cua_heron`)
+- [x] Differentiable **Heron Noise-Aware Training (NAT)** (`--train-noise-preset heron`) + live noisy Qiskit Aer `SamplerV2` robustness suite (`ideal`, `heron`, `heron_mitigated`, `eagle`, `nisq_heavy`)
+- [ ] Real IBM Quantum hardware execution (parallel disjoint coupled-pair tiling on Heron/Eagle)
