@@ -123,6 +123,19 @@ class QQwen3_5(nn.Module):
                     raise AttributeError(f"CayleyUnitaryAdapter has no attribute {k!r}.")
                 setattr(self.quantum_cua, k, v)
 
+    def set_classical_noise(
+        self,
+        preset: str | None,
+        noise_scale: float = 1.0,
+        shots: int | None = 2048,
+    ) -> None:
+        """Configure the differentiable PyTorch noise channel across all CUAs."""
+        self.decoder.set_classical_noise(preset=preset, noise_scale=noise_scale, shots=shots)
+        if isinstance(self.quantum_cua, CayleyUnitaryAdapter):
+            self.quantum_cua.set_classical_noise(
+                preset=preset, noise_scale=noise_scale, shots=shots
+            )
+
     @torch.no_grad()
     def forward_prefix(
         self,

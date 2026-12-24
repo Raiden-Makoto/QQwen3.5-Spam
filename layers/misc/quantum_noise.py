@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+import math
 from typing import Any
 
 import numpy as np  # type: ignore
@@ -292,4 +293,54 @@ def make_noisy_sampler(
         "spec": spec,
         "noise_model": noise_model,
         "readout_mitigated": m_inv is not None,
+    }
+
+
+def build_differentiable_noise_channel(
+    preset: str = "heron",
+    noise_scale: float = 1.0,
+    n_1q: int = 16,
+    n_2q: int = 3,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Build a differentiable PyTorch 2-qubit probability channel matching an Aer preset.
+
+    Models ``n_1q`` physical 1Q gates (``sx``/``x``), ``n_2q`` native 2Q entangling
+    gates (``cz``/``ecr``), global depolarizing survival, ``T1`` amplitude damping
+    over total circuit duration, and asymmetric single-qubit readout confusion.
+    Returns a dict with ``active``, ``t_matrix`` ((4, 4) float32 tensor),
+    ``depol_survival`` (float), and ``spec`` (scaled ``HardwareNoiseSpec``).
+    """
+    import torch  # type: ignore
+
+    _, spec = build_noise_model(preset=preset, noise_scale=noise_scale, **overrides)
+    if not spec.noisy or noise_scale == 0.0:
+        return {
+            "active": False,
+            "t_matrix": torch.eye(4, dtype=torch.float32),
+            "depol_survival": 1.0,
+            "spec": spec,
+        }
+
+    depol_survival = ((1.0 - spec.depol_1q) ** n_1q) * ((1.0 - spec.depol_2q) ** n_2q)
+    t_circ_us = (n_1q * spec.gate_time_1q_ns + n_2q * spec.gate_time_2q_ns) * 1e-3
+    gamma = (1.0 - math.exp(-t_circ_us / spec.t1_us)) if spec.t1_us > 0.0 else 0.0
+
+    d1 = torch.tensor([[1.0, gamma], [0.0, 1.0 - gamma]], dtype=torch.float32)
+    d2 = torch.kron(d1, d1)
+
+    p10 = spec.readout_p10
+    p01 = spec.readout_p01
+    r1 = torch.tensor(
+        [[1.0 - p10, p01], [p10, 1.0 - p01]],
+        dtype=torch.float32,
+    )
+    m_ro = torch.kron(r1, r1)
+    t_matrix = m_ro @ d2
+
+    return {
+        "active": True,
+        "t_matrix": t_matrix,
+        "depol_survival": float(depol_survival),
+        "spec": spec,
     }

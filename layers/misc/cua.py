@@ -41,6 +41,9 @@ class CayleyUnitaryAdapter(nn.Module):
         coupling_map: list[list[int]] | None = None,
         readout_mitigation_matrix: Any = None,
         use_state_prep_barrier: bool = True,
+        train_noise_preset: str | None = None,
+        train_noise_scale: float = 1.0,
+        train_noise_shots: int | None = None,
     ):
         super().__init__()
         if block_size < 2 or (block_size & (block_size - 1)) != 0:
@@ -78,6 +81,58 @@ class CayleyUnitaryAdapter(nn.Module):
         self.use_state_prep_barrier = use_state_prep_barrier
         self.last_quantum_stats: dict[str, Any] | None = None
 
+        # Optional differentiable hardware noise channel for noise-aware training (NAT)
+        self.register_buffer(
+            "_noise_t_matrix",
+            torch.eye(block_size, dtype=torch.float32),
+            persistent=False,
+        )
+        self._noise_active: bool = False
+        self._noise_depol_survival: float = 1.0
+        self.train_noise_preset: str | None = None
+        self.train_noise_scale: float = 1.0
+        self.train_noise_shots: int | None = None
+        if train_noise_preset is not None:
+            self.set_classical_noise(
+                preset=train_noise_preset,
+                noise_scale=train_noise_scale,
+                shots=train_noise_shots,
+            )
+
+    def set_classical_noise(
+        self,
+        preset: str | None,
+        noise_scale: float = 1.0,
+        shots: int | None = 2048,
+    ) -> None:
+        """Enable or disable the differentiable PyTorch superconducting noise channel."""
+        if preset is None or preset == "ideal" or noise_scale == 0.0:
+            self._noise_active = False
+            self._noise_depol_survival = 1.0
+            self._noise_t_matrix = torch.eye(
+                self.block_size, device=self.theta.device, dtype=torch.float32
+            )
+            self.train_noise_preset = None
+            self.train_noise_scale = float(noise_scale)
+            self.train_noise_shots = None
+            return
+
+        if self.block_size != 4:
+            raise ValueError(
+                f"Differentiable noise channel currently supports block_size=4 (2 qubits), got {self.block_size}."
+            )
+        from .quantum_noise import build_differentiable_noise_channel
+
+        ch = build_differentiable_noise_channel(preset=preset, noise_scale=noise_scale)
+        self._noise_active = bool(ch["active"])
+        self._noise_depol_survival = float(ch["depol_survival"])
+        self._noise_t_matrix = ch["t_matrix"].to(
+            device=self.theta.device, dtype=torch.float32
+        )
+        self.train_noise_preset = preset
+        self.train_noise_scale = float(noise_scale)
+        self.train_noise_shots = shots
+
     def cayley_blocks(self) -> torch.Tensor:
         """Compute (num_blocks, block_size, block_size) orthogonal blocks in SO(block_size)."""
         device = self.theta.device
@@ -91,7 +146,7 @@ class CayleyUnitaryAdapter(nn.Module):
         return Q
 
     def forward_classical(self, x: torch.Tensor) -> torch.Tensor:
-        """Exact PyTorch forward pass: |Q @ x| * sgn(x) computed in float32."""
+        """Exact PyTorch forward pass (or differentiable noisy channel when NAT is active)."""
         if x.shape[-1] != self.hidden_size:
             raise ValueError(
                 f"Expected last dimension {self.hidden_size}, got {x.shape[-1]}."
@@ -101,8 +156,36 @@ class CayleyUnitaryAdapter(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             x_blocks = x.to(dtype=torch.float32).reshape(-1, self.num_blocks, self.block_size)
             Q = self.cayley_blocks().to(device=x.device)
-            rotated = torch.einsum("noi,bni->bno", Q, x_blocks)
-            out = rotated.abs() * torch.sign(x_blocks)
+            if not self._noise_active:
+                rotated = torch.einsum("noi,bni->bno", Q, x_blocks)
+                out = rotated.abs() * torch.sign(x_blocks)
+            else:
+                r_sq = x_blocks.square().sum(dim=-1, keepdim=True)
+                nonzero = r_sq > 1e-24
+                r = torch.sqrt(r_sq.clamp_min(1e-24))
+                x_hat = torch.where(nonzero, x_blocks / r, torch.zeros_like(x_blocks))
+                p_ideal = torch.einsum("noi,bni->bno", Q, x_hat).square()
+                lam = self._noise_depol_survival
+                p_depol = lam * p_ideal + (1.0 - lam) / float(self.block_size)
+                t_mat = self._noise_t_matrix.to(device=x.device, dtype=torch.float32)
+                p_noisy = torch.einsum("ij,bnj->bni", t_mat, p_depol).clamp_min(1e-6)
+                if (
+                    self.training
+                    and self.train_noise_shots is not None
+                    and self.train_noise_shots > 0
+                ):
+                    std = torch.sqrt(
+                        (p_noisy * (1.0 - p_noisy) / float(self.train_noise_shots)).clamp_min(
+                            1e-12
+                        )
+                    )
+                    p_noisy = (p_noisy + std * torch.randn_like(p_noisy)).clamp_min(1e-6)
+                    p_noisy = p_noisy / p_noisy.sum(dim=-1, keepdim=True)
+                out = torch.where(
+                    nonzero,
+                    torch.sqrt(p_noisy) * r * torch.sign(x_blocks),
+                    torch.zeros_like(x_blocks),
+                )
         return out.reshape(orig_shape).to(dtype=orig_dtype)
 
     @torch.no_grad()

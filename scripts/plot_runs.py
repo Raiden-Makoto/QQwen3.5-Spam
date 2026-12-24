@@ -14,10 +14,12 @@ sns.set_theme(style="whitegrid", context="notebook")
 MODE_DISPLAY = {
     "regular": "Regular Qwen",
     "cua": "Qwen + CUA",
+    "cua_heron": "Qwen + CUA (Heron NAT)",
 }
 MODE_COLORS = {
-    "regular": "#2563EB",  # blue
-    "cua": "#7C3AED",      # violet
+    "regular": "#2563EB",   # blue
+    "cua": "#7C3AED",       # violet
+    "cua_heron": "#059669", # emerald
 }
 QUANTUM_COLOR = "#059669"  # emerald
 ZEROSHOT_COLOR = "#94A3B8" # slate
@@ -51,8 +53,8 @@ def load_runs(runs_dir: Path, modes: list[str] | None = None) -> dict[str, dict[
     if not discovered:
         raise FileNotFoundError(f"No metrics.json files found under {runs_dir}")
 
-    # Canonical ordering: regular, cua, then alphabetical extras
-    order = ["regular", "cua"]
+    # Canonical ordering: regular, cua, cua_heron, then alphabetical extras
+    order = ["regular", "cua", "cua_heron"]
     ordered_keys = [k for k in order if k in discovered] + sorted(
         k for k in discovered if k not in order
     )
@@ -128,8 +130,22 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
         if best_ep in epochs:
             bi = epochs.index(best_ep)
             ax_loss.scatter([best_ep], [val_loss[bi]], s=180, marker="*", color="#F59E0B", edgecolor="black", zorder=6)
-        _annotate_points(ax_loss, epochs[:1], val_loss[:1], color, dy=9, va="bottom")
-        _annotate_points(ax_loss, epochs[1:], val_loss[1:], color, dy=-10 if i == 0 else 10, va="top" if i == 0 else "bottom")
+        _annotate_points(
+            ax_loss,
+            epochs[:1],
+            val_loss[:1],
+            color,
+            dy=(9 if i == 0 else (20 if i == 1 else -14)),
+            va=("bottom" if i < 2 else "top"),
+        )
+        _annotate_points(
+            ax_loss,
+            epochs[1:],
+            val_loss[1:],
+            color,
+            dy=(-12 if i == 0 else (10 if i == 1 else 22)),
+            va=("top" if i == 0 else "bottom"),
+        )
 
         # (0, 1) F1
         ax_f1.plot(epochs, val_f1, marker="o", linewidth=2.2, color=color, label=label)
@@ -139,8 +155,22 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
                 [best_ep], [val_f1[bi]], s=190, marker="*", color="#F59E0B",
                 edgecolor="black", zorder=6, label=f"Best epoch ({mode}: ep {best_ep})",
             )
-        _annotate_points(ax_f1, epochs[:1], val_f1[:1], color, dy=-10, va="top")
-        _annotate_points(ax_f1, epochs[1:], val_f1[1:], color, dy=10 if i == 0 else -10, va="bottom" if i == 0 else "top")
+        _annotate_points(
+            ax_f1,
+            epochs[:1],
+            val_f1[:1],
+            color,
+            dy=(-10 if i < 2 else 10),
+            va=("top" if i < 2 else "bottom"),
+        )
+        _annotate_points(
+            ax_f1,
+            epochs[1:],
+            val_f1[1:],
+            color,
+            dy=(10 if i == 0 else (-11 if i == 1 else -23)),
+            va=("bottom" if i == 0 else "top"),
+        )
 
         # (1, 0) PR-AUC & ROC-AUC
         ax_auc.plot(epochs, val_pr, marker="o", linewidth=2.2, color=color, label=f"{label} PR-AUC")
@@ -148,12 +178,41 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
             epochs, val_roc, marker="^", linestyle="--", linewidth=1.8, alpha=0.8,
             color=color, label=f"{label} ROC-AUC",
         )
-        _annotate_points(ax_auc, epochs[:1], val_pr[:1], color, dy=-10, va="top")
-        _annotate_points(ax_auc, epochs[1:], val_pr[1:], color, dy=-12 if i == 0 else 10, va="top" if i == 0 else "bottom")
+        _annotate_points(
+            ax_auc,
+            epochs[:1],
+            val_pr[:1],
+            color,
+            dy=(-10 if i < 2 else 10),
+            va=("top" if i < 2 else "bottom"),
+        )
+        _annotate_points(
+            ax_auc,
+            epochs[1:],
+            val_pr[1:],
+            color,
+            dy=(-12 if i == 0 else (10 if i == 1 else 22)),
+            va=("top" if i == 0 else "bottom"),
+        )
 
         # (1, 1) Accuracy
         ax_acc.plot(epochs, val_acc, marker="o", linewidth=2.2, color=color, label=label)
-        _annotate_points(ax_acc, epochs, val_acc, color, dy=9 if i == 0 else -10, va="bottom" if i == 0 else "top")
+        _annotate_points(
+            ax_acc,
+            epochs[:1],
+            val_acc[:1],
+            color,
+            dy=(-10 if i < 2 else 10),
+            va=("top" if i < 2 else "bottom"),
+        )
+        _annotate_points(
+            ax_acc,
+            epochs[1:],
+            val_acc[1:],
+            color,
+            dy=(9 if i == 0 else (-10 if i == 1 else -22)),
+            va=("bottom" if i == 0 else "top"),
+        )
 
     f1_ylabel = "Macro F1 Score" if num_classes > 2 else "F1 Score (Spam)"
     for ax, title, ylabel in [
@@ -296,7 +355,12 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
             [f"{cm[r, c]}\n({pct[r, c]:.1f}%)" for c in range(c_dim)]
             for r in range(c_dim)
         ])
-        cmap = "Blues" if mode == "regular" else "Purples"
+        if mode == "regular":
+            cmap = "Blues"
+        elif mode == "cua_heron":
+            cmap = "Greens"
+        else:
+            cmap = "Purples"
         tick_labels = (
             short_names
             if len(short_names) == c_dim

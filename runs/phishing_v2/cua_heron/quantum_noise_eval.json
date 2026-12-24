@@ -1,0 +1,544 @@
+{
+  "meta": {
+    "checkpoint": "runs/phishing_v2/cua_heron/best_trainable.pt",
+    "dataset": "phishing_v2",
+    "num_classes": 4,
+    "class_names": [
+      "legitimate_email",
+      "phishing_email",
+      "legitimate_url",
+      "phishing_url"
+    ],
+    "class_counts": {
+      "legitimate_email": 8,
+      "phishing_email": 8,
+      "legitimate_url": 8,
+      "phishing_url": 8
+    },
+    "cua_layers": [
+      11,
+      15,
+      19,
+      23
+    ],
+    "best_epoch": 2,
+    "samples": 32,
+    "sampling": "balanced",
+    "shots": 2048,
+    "calib_shots": 8192,
+    "noise_scale": 1.0,
+    "optimization_level": 1,
+    "seed": 42,
+    "max_length": 256
+  },
+  "regimes": {
+    "classical": {
+      "preset": "classical",
+      "readout_mitigated": false,
+      "metrics": {
+        "samples": 32,
+        "loss": 1.0968998936004937,
+        "accuracy": 0.90625,
+        "precision": 0.9318181818181819,
+        "recall": 0.90625,
+        "f1": 0.902834008097166,
+        "roc_auc": 0.98828125,
+        "pr_auc": 0.9733602335164835,
+        "confusion_matrix": [
+          [
+            8,
+            0,
+            0,
+            0
+          ],
+          [
+            3,
+            5,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            8,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            8
+          ]
+        ]
+      },
+      "fidelity": {
+        "pred_agreement": 1.0,
+        "logit_cosine_sim": 1.0,
+        "prob_mae": 0.0,
+        "prob_max_err": 0.0,
+        "spam_prob_mae": 0.0,
+        "spam_prob_max_err": 0.0
+      },
+      "circuit_stats": null,
+      "noise_spec": null,
+      "seconds": 7.382430791854858,
+      "rss_gb": 0.6307830810546875,
+      "mps_gb": 3.9704132080078125
+    },
+    "ideal": {
+      "preset": "ideal",
+      "readout_mitigated": false,
+      "metrics": {
+        "samples": 32,
+        "loss": 1.0649105105549097,
+        "accuracy": 0.9375,
+        "precision": 0.95,
+        "recall": 0.9375,
+        "f1": 0.9365079365079365,
+        "roc_auc": 0.98828125,
+        "pr_auc": 0.9733602335164835,
+        "confusion_matrix": [
+          [
+            8,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            6,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            8,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            8
+          ]
+        ]
+      },
+      "fidelity": {
+        "pred_agreement": 0.96875,
+        "logit_cosine_sim": 0.9999841236607865,
+        "prob_mae": 0.0019659361392969643,
+        "prob_max_err": 0.02194589376449585,
+        "spam_prob_mae": 0.0019659361392969643,
+        "spam_prob_max_err": 0.02194589376449585
+      },
+      "circuit_stats": {
+        "num_circuits": 4096,
+        "sample_ops": {
+          "unitary": 4,
+          "barrier": 2,
+          "measure": 2,
+          "cx": 1
+        },
+        "sample_depth": 5,
+        "sample_2q_gates": 1,
+        "basis_gates": null,
+        "readout_mitigated": false,
+        "transpile_seconds": 2.1101782920304686,
+        "sim_seconds": 2.369133458007127
+      },
+      "noise_spec": {
+        "name": "ideal",
+        "description": "Noiseless statevector sampling (finite-shot variance only).",
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "entangling_gate": "cz",
+        "t1_us": 0.0,
+        "t2_us": 0.0,
+        "gate_time_1q_ns": 0.0,
+        "gate_time_2q_ns": 0.0,
+        "depol_1q": 0.0,
+        "depol_2q": 0.0,
+        "readout_p10": 0.0,
+        "readout_p01": 0.0,
+        "noisy": false
+      },
+      "seconds": 123.94623766699806,
+      "rss_gb": 1.63531494140625,
+      "mps_gb": 3.9704132080078125
+    },
+    "heron": {
+      "preset": "heron",
+      "readout_mitigated": false,
+      "metrics": {
+        "samples": 32,
+        "loss": 1.1516992710530758,
+        "accuracy": 0.90625,
+        "precision": 0.9222222222222222,
+        "recall": 0.90625,
+        "f1": 0.9051353874883288,
+        "roc_auc": 0.9895833333333333,
+        "pr_auc": 0.9761380112942613,
+        "confusion_matrix": [
+          [
+            8,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            6,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            7,
+            1
+          ],
+          [
+            0,
+            0,
+            0,
+            8
+          ]
+        ]
+      },
+      "fidelity": {
+        "pred_agreement": 0.9375,
+        "logit_cosine_sim": 0.9997807425096517,
+        "prob_mae": 0.01184184568590041,
+        "prob_max_err": 0.3972108066082001,
+        "spam_prob_mae": 0.01184184568590041,
+        "spam_prob_max_err": 0.3972108066082001
+      },
+      "circuit_stats": {
+        "num_circuits": 4096,
+        "sample_ops": {
+          "rz": 18,
+          "sx": 14,
+          "cz": 3,
+          "barrier": 2,
+          "measure": 2
+        },
+        "sample_depth": 23,
+        "sample_2q_gates": 3,
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "readout_mitigated": false,
+        "transpile_seconds": 3.3416297079529613,
+        "sim_seconds": 4.845850333105773
+      },
+      "noise_spec": {
+        "name": "heron",
+        "description": "IBM Heron r2 / System Two class (CZ, ~0.25% 2Q, ~1.5% readout).",
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "entangling_gate": "cz",
+        "t1_us": 220.0,
+        "t2_us": 150.0,
+        "gate_time_1q_ns": 32.0,
+        "gate_time_2q_ns": 68.0,
+        "depol_1q": 0.00025,
+        "depol_2q": 0.0025,
+        "readout_p10": 0.012,
+        "readout_p01": 0.018,
+        "noisy": true
+      },
+      "seconds": 181.505464958027,
+      "rss_gb": 1.8104095458984375,
+      "mps_gb": 3.9704132080078125
+    },
+    "heron_mitigated": {
+      "preset": "heron",
+      "readout_mitigated": true,
+      "metrics": {
+        "samples": 32,
+        "loss": 1.0800525983795524,
+        "accuracy": 0.9375,
+        "precision": 0.95,
+        "recall": 0.9375,
+        "f1": 0.9365079365079365,
+        "roc_auc": 0.9895833333333333,
+        "pr_auc": 0.9761380112942613,
+        "confusion_matrix": [
+          [
+            8,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            6,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            8,
+            0
+          ],
+          [
+            0,
+            0,
+            0,
+            8
+          ]
+        ]
+      },
+      "fidelity": {
+        "pred_agreement": 0.96875,
+        "logit_cosine_sim": 0.9999540787754697,
+        "prob_mae": 0.006138794770695455,
+        "prob_max_err": 0.21288681030273438,
+        "spam_prob_mae": 0.006138794770695455,
+        "spam_prob_max_err": 0.21288681030273438
+      },
+      "circuit_stats": {
+        "num_circuits": 4096,
+        "sample_ops": {
+          "rz": 18,
+          "sx": 14,
+          "cz": 3,
+          "barrier": 2,
+          "measure": 2
+        },
+        "sample_depth": 23,
+        "sample_2q_gates": 3,
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "readout_mitigated": true,
+        "transpile_seconds": 3.335324583109468,
+        "sim_seconds": 4.8241424998268485
+      },
+      "noise_spec": {
+        "name": "heron",
+        "description": "IBM Heron r2 / System Two class (CZ, ~0.25% 2Q, ~1.5% readout).",
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "entangling_gate": "cz",
+        "t1_us": 220.0,
+        "t2_us": 150.0,
+        "gate_time_1q_ns": 32.0,
+        "gate_time_2q_ns": 68.0,
+        "depol_1q": 0.00025,
+        "depol_2q": 0.0025,
+        "readout_p10": 0.012,
+        "readout_p01": 0.018,
+        "noisy": true
+      },
+      "seconds": 181.67902000015602,
+      "rss_gb": 1.8102569580078125,
+      "mps_gb": 3.9704132080078125
+    },
+    "eagle": {
+      "preset": "eagle",
+      "readout_mitigated": false,
+      "metrics": {
+        "samples": 32,
+        "loss": 1.2373861595988274,
+        "accuracy": 0.90625,
+        "precision": 0.9222222222222222,
+        "recall": 0.90625,
+        "f1": 0.9051353874883288,
+        "roc_auc": 0.98828125,
+        "pr_auc": 0.970929677960928,
+        "confusion_matrix": [
+          [
+            8,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            6,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            7,
+            1
+          ],
+          [
+            0,
+            0,
+            0,
+            8
+          ]
+        ]
+      },
+      "fidelity": {
+        "pred_agreement": 0.9375,
+        "logit_cosine_sim": 0.9991836926482309,
+        "prob_mae": 0.01919859617997588,
+        "prob_max_err": 0.540232926607132,
+        "spam_prob_mae": 0.01919859617997588,
+        "spam_prob_max_err": 0.540232926607132
+      },
+      "circuit_stats": {
+        "num_circuits": 4096,
+        "sample_ops": {
+          "rz": 17,
+          "sx": 15,
+          "ecr": 3,
+          "barrier": 2,
+          "measure": 2,
+          "x": 1
+        },
+        "sample_depth": 23,
+        "sample_2q_gates": 3,
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "ecr"
+        ],
+        "readout_mitigated": false,
+        "transpile_seconds": 3.513310292037204,
+        "sim_seconds": 4.8882303750142455
+      },
+      "noise_spec": {
+        "name": "eagle",
+        "description": "IBM Eagle r3 class (ECR, ~0.8% 2Q, ~2.5% readout).",
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "ecr"
+        ],
+        "entangling_gate": "ecr",
+        "t1_us": 150.0,
+        "t2_us": 100.0,
+        "gate_time_1q_ns": 60.0,
+        "gate_time_2q_ns": 660.0,
+        "depol_1q": 0.0005,
+        "depol_2q": 0.008,
+        "readout_p10": 0.02,
+        "readout_p01": 0.03,
+        "noisy": true
+      },
+      "seconds": 184.03232908411883,
+      "rss_gb": 1.811279296875,
+      "mps_gb": 3.9704132080078125
+    },
+    "nisq_heavy": {
+      "preset": "nisq_heavy",
+      "readout_mitigated": false,
+      "metrics": {
+        "samples": 32,
+        "loss": 1.4313001111149788,
+        "accuracy": 0.90625,
+        "precision": 0.9222222222222222,
+        "recall": 0.90625,
+        "f1": 0.9051353874883288,
+        "roc_auc": 0.98828125,
+        "pr_auc": 0.970929677960928,
+        "confusion_matrix": [
+          [
+            8,
+            0,
+            0,
+            0
+          ],
+          [
+            2,
+            6,
+            0,
+            0
+          ],
+          [
+            0,
+            0,
+            7,
+            1
+          ],
+          [
+            0,
+            0,
+            0,
+            8
+          ]
+        ]
+      },
+      "fidelity": {
+        "pred_agreement": 0.9375,
+        "logit_cosine_sim": 0.9976291858415922,
+        "prob_mae": 0.03582334583670388,
+        "prob_max_err": 0.6327159851789474,
+        "spam_prob_mae": 0.03582334583670388,
+        "spam_prob_max_err": 0.6327159851789474
+      },
+      "circuit_stats": {
+        "num_circuits": 4096,
+        "sample_ops": {
+          "rz": 18,
+          "sx": 14,
+          "cz": 3,
+          "barrier": 2,
+          "measure": 2
+        },
+        "sample_depth": 23,
+        "sample_2q_gates": 3,
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "readout_mitigated": false,
+        "transpile_seconds": 3.356924292165786,
+        "sim_seconds": 4.767956417053938
+      },
+      "noise_spec": {
+        "name": "nisq_heavy",
+        "description": "Stressed NISQ device (CZ, ~2.5% 2Q, ~5.0% readout, short T1/T2).",
+        "basis_gates": [
+          "rz",
+          "sx",
+          "x",
+          "cz"
+        ],
+        "entangling_gate": "cz",
+        "t1_us": 50.0,
+        "t2_us": 30.0,
+        "gate_time_1q_ns": 60.0,
+        "gate_time_2q_ns": 300.0,
+        "depol_1q": 0.002,
+        "depol_2q": 0.025,
+        "readout_p10": 0.045,
+        "readout_p01": 0.055,
+        "noisy": true
+      },
+      "seconds": 182.16769916703925,
+      "rss_gb": 1.8124542236328125,
+      "mps_gb": 3.9704132080078125
+    }
+  }
+}

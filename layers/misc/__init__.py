@@ -2,6 +2,7 @@ from .cua import CayleyUnitaryAdapter
 from .quantum_noise import (
     HARDWARE_PRESETS,
     HardwareNoiseSpec,
+    build_differentiable_noise_channel,
     build_noise_model,
     calibrate_readout_mitigation,
     make_noisy_sampler,
@@ -16,6 +17,7 @@ __all__ = [
     "RMSNorm",
     "RMSNormGated",
     "TokenEmbedding",
+    "build_differentiable_noise_channel",
     "build_noise_model",
     "calibrate_readout_mitigation",
     "make_noisy_sampler",

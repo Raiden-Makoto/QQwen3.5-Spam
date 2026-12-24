@@ -158,6 +158,16 @@ class DecoderStack(nn.Module):
                     raise AttributeError(f"CayleyUnitaryAdapter has no attribute {k!r}.")
                 setattr(cua, k, v)
 
+    def set_classical_noise(
+        self,
+        preset: str | None,
+        noise_scale: float = 1.0,
+        shots: int | None = 2048,
+    ) -> None:
+        """Configure the differentiable PyTorch noise channel on all in-block CUAs."""
+        for _, cua in self.cua_modules():
+            cua.set_classical_noise(preset=preset, noise_scale=noise_scale, shots=shots)
+
     def set_gradient_checkpointing(self, enabled: bool) -> None:
         """Enable or disable activation checkpointing across decoder layers during training."""
         self.gradient_checkpointing = bool(enabled)

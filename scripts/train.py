@@ -681,6 +681,17 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         trainable_count = model.freeze_backbone()
         trainable_params = model.cua_parameters()
         trainable_desc = f"in-block CUAs at {list(cua_layers)}"
+        if args.train_noise_preset not in (None, "ideal"):
+            shots_arg = args.train_noise_shots if args.train_noise_shots > 0 else None
+            model.set_classical_noise(
+                args.train_noise_preset,
+                noise_scale=args.train_noise_scale,
+                shots=shots_arg,
+            )
+            trainable_desc += (
+                f" [NAT preset={args.train_noise_preset}, "
+                f"scale={args.train_noise_scale}x, shots={shots_arg or 'inf'}]"
+            )
     else:
         trainable_params, trainable_names = prepare_regular_trainable(model, args.cua_layers)
         trainable_count = sum(p.numel() for p in trainable_params)
@@ -950,12 +961,19 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     # Restore best trainable weights & save lightweight checkpoint
     model.load_state_dict(best_state, strict=False)
-    run_dir = output_dir / mode
+    use_nat = mode == "cua" and args.train_noise_preset not in (None, "ideal")
+    run_name = (
+        args.run_name
+        if args.run_name is not None
+        else (f"cua_{args.train_noise_preset}" if use_nat else mode)
+    )
+    run_dir = output_dir / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = run_dir / "best_trainable.pt"
     torch.save(
         {
             "mode": mode,
+            "run_name": run_name,
             "dataset": args.dataset,
             "num_classes": num_classes,
             "class_names": class_names,
@@ -963,6 +981,11 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             "label_token_ids": label_token_ids,
             "max_length": args.max_length,
             "cua_layers": list(args.cua_layers),
+            "train_noise_preset": args.train_noise_preset if use_nat else None,
+            "train_noise_scale": float(args.train_noise_scale) if use_nat else 1.0,
+            "train_noise_shots": (
+                args.train_noise_shots if (use_nat and args.train_noise_shots > 0) else None
+            ),
             "best_epoch": best_epoch,
             "state_dict": best_state,
         },
@@ -971,7 +994,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     test_metrics, test_preds = evaluate(model, test_loader, label_token_ids, class_names, class_weights)
     print(
-        f"Test [{mode}, best epoch {best_epoch}]: "
+        f"Test [{run_name}, best epoch {best_epoch}]: "
         f"loss={test_metrics['loss']:.4f}  acc={test_metrics['accuracy']:.4f}  "
         f"prec={test_metrics['precision']:.4f}  rec={test_metrics['recall']:.4f}  "
         f"f1={test_metrics['f1']:.4f}  roc_auc={_fmt_metric(test_metrics['roc_auc'])}  "
@@ -981,6 +1004,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     result: dict[str, Any] = {
         "mode": mode,
+        "run_name": run_name,
         "dataset": args.dataset,
         "num_classes": num_classes,
         "class_names": class_names,
@@ -988,6 +1012,11 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         "label_token_ids": label_token_ids,
         "max_length": args.max_length,
         "cua_layers": list(args.cua_layers),
+        "train_noise_preset": args.train_noise_preset if use_nat else None,
+        "train_noise_scale": float(args.train_noise_scale) if use_nat else 1.0,
+        "train_noise_shots": (
+            args.train_noise_shots if (use_nat and args.train_noise_shots > 0) else None
+        ),
         "trainable_params": trainable_count,
         "best_epoch": best_epoch,
         "zero_shot_val": zero_shot_val,
@@ -995,6 +1024,19 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         "test": test_metrics,
         "checkpoint": str(ckpt_path),
     }
+
+    if use_nat:
+        model.set_classical_noise(None)
+        clean_metrics, _ = evaluate(
+            model, test_loader, label_token_ids, class_names, class_weights
+        )
+        result["test_noiseless"] = clean_metrics
+        print(
+            f"Test [{run_name} noiseless-eval, best epoch {best_epoch}]: "
+            f"loss={clean_metrics['loss']:.4f}  acc={clean_metrics['accuracy']:.4f}  "
+            f"f1={clean_metrics['f1']:.4f}  pr_auc={_fmt_metric(clean_metrics['pr_auc'])}",
+            flush=True,
+        )
 
     if mode == "cua" and args.eval_quantum:
         from layers.misc import make_noisy_sampler
@@ -1118,6 +1160,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--quantum-noise-scale", type=float, default=1.0)
     parser.add_argument("--quantum-readout-mitigation", action="store_true")
+    parser.add_argument(
+        "--train-noise-preset",
+        choices=["ideal", "heron", "eagle", "nisq_heavy"],
+        default=None,
+    )
+    parser.add_argument("--train-noise-scale", type=float, default=1.0)
+    parser.add_argument("--train-noise-shots", type=int, default=2048)
+    parser.add_argument("--run-name", type=str, default=None)
     parser.add_argument("--output-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default=None)
     return parser.parse_args()
