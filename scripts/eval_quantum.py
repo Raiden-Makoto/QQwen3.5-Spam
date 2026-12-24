@@ -35,7 +35,7 @@ from data import (
     build_phishing_v2_dataloaders,
     build_sms_spam_dataloaders,
 )
-from layers.misc import HARDWARE_PRESETS, make_noisy_sampler
+from layers.misc import HARDWARE_PRESETS, CayleyUnitaryAdapter, make_noisy_sampler
 from model import QQwen3_5
 
 
@@ -566,6 +566,8 @@ def main() -> None:
 
     ckpt = torch.load(args.checkpoint, map_location="cpu")
     cua_layers = tuple(ckpt["cua_layers"])
+    head_cua = bool(ckpt.get("head_cua", False))
+    cua_block_size = int(ckpt.get("cua_block_size", 4))
     dataset_name = args.dataset or ckpt.get("dataset", "sms_spam")
     max_length = (
         args.max_length
@@ -574,7 +576,8 @@ def main() -> None:
     )
     print(
         f"Loading checkpoint {args.checkpoint} (dataset={dataset_name}, "
-        f"cua_layers={list(cua_layers)}, best_epoch={ckpt.get('best_epoch')}, max_length={max_length})",
+        f"cua_layers={list(cua_layers)}, head_cua={head_cua}, block_size={cua_block_size}, "
+        f"best_epoch={ckpt.get('best_epoch')}, max_length={max_length})",
         flush=True,
     )
 
@@ -582,6 +585,8 @@ def main() -> None:
     model = QQwen3_5.from_pretrained(
         "Qwen/Qwen3.5-2B-Base",
         cua_layers=cua_layers,
+        cua_kwargs={"block_size": cua_block_size},
+        quantum_cua=(CayleyUnitaryAdapter(block_size=cua_block_size) if head_cua else None),
         local_files_only=True,
         device=args.device,
     )
@@ -590,7 +595,10 @@ def main() -> None:
         raise RuntimeError(f"Unexpected checkpoint keys: {unexpected}")
     # Only verify that every CUA theta was loaded (missing backbone keys are expected)
     loaded_keys = set(ckpt["state_dict"].keys())
-    cua_missing = [k for k in missing if ".mlp_cua." in k and k not in loaded_keys]
+    cua_missing = [
+        k for k in missing
+        if (".mlp_cua." in k or k.startswith("quantum_cua.")) and k not in loaded_keys
+    ]
     if cua_missing:
         raise RuntimeError(f"Missing CUA parameters in checkpoint: {cua_missing}")
     model.eval()

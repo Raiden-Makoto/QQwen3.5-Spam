@@ -15,11 +15,13 @@ MODE_DISPLAY = {
     "regular": "Regular Qwen",
     "cua": "Qwen + CUA",
     "cua_heron": "Qwen + CUA (Heron NAT)",
+    "cua_tuned": "Qwen + CUA (Tuned)",
 }
 MODE_COLORS = {
     "regular": "#2563EB",   # blue
     "cua": "#7C3AED",       # violet
     "cua_heron": "#059669", # emerald
+    "cua_tuned": "#D97706", # amber
 }
 QUANTUM_COLOR = "#059669"  # emerald
 ZEROSHOT_COLOR = "#94A3B8" # slate
@@ -53,8 +55,8 @@ def load_runs(runs_dir: Path, modes: list[str] | None = None) -> dict[str, dict[
     if not discovered:
         raise FileNotFoundError(f"No metrics.json files found under {runs_dir}")
 
-    # Canonical ordering: regular, cua, cua_heron, then alphabetical extras
-    order = ["regular", "cua", "cua_heron"]
+    # Canonical ordering: regular, cua, cua_heron, cua_tuned, then alphabetical extras
+    order = ["regular", "cua", "cua_heron", "cua_tuned"]
     ordered_keys = [k for k in order if k in discovered] + sorted(
         k for k in discovered if k not in order
     )
@@ -359,6 +361,8 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
             cmap = "Blues"
         elif mode == "cua_heron":
             cmap = "Greens"
+        elif mode == "cua_tuned":
+            cmap = "Oranges"
         else:
             cmap = "Purples"
         tick_labels = (

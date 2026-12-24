@@ -34,6 +34,7 @@ from data import (
     build_phishing_v2_dataloaders,
     build_sms_spam_dataloaders,
 )
+from layers.misc import CayleyUnitaryAdapter
 from model import DEFAULT_CUA_LAYERS, QQwen3_5
 
 
@@ -661,10 +662,17 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         configure_mps_memory_limit(args.max_ram_gb)
 
     cua_layers = tuple(args.cua_layers) if mode == "cua" else ()
+    use_head_cua = bool(mode == "cua" and args.head_cua)
+    cua_kwargs = {"block_size": args.cua_block_size} if mode == "cua" else None
+    quantum_cua = (
+        CayleyUnitaryAdapter(block_size=args.cua_block_size) if use_head_cua else None
+    )
     t_load = time.perf_counter()
     model = QQwen3_5.from_pretrained(
         "Qwen/Qwen3.5-2B-Base",
         cua_layers=cua_layers,
+        cua_kwargs=cua_kwargs,
+        quantum_cua=quantum_cua,
         local_files_only=True,
         device=args.device,
     )
@@ -680,7 +688,11 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     if mode == "cua":
         trainable_count = model.freeze_backbone()
         trainable_params = model.cua_parameters()
-        trainable_desc = f"in-block CUAs at {list(cua_layers)}"
+        trainable_desc = (
+            f"in-block CUAs at {list(cua_layers)}"
+            + (" + head CUA" if use_head_cua else "")
+            + f" (block_size={args.cua_block_size})"
+        )
         if args.train_noise_preset not in (None, "ideal"):
             shots_arg = args.train_noise_shots if args.train_noise_shots > 0 else None
             model.set_classical_noise(
@@ -842,10 +854,21 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer,
-        T_max=max(args.epochs * steps_per_epoch, 1),
-    )
+    total_opt_steps = max(args.epochs * steps_per_epoch, 1)
+    warmup_steps = int(total_opt_steps * args.warmup_ratio) if args.warmup_ratio > 0 else 0
+    if warmup_steps > 0:
+        def _lr_lambda(step: int) -> float:
+            if step < warmup_steps:
+                return float(step + 1) / float(warmup_steps)
+            progress = float(step - warmup_steps) / float(max(total_opt_steps - warmup_steps, 1))
+            return 0.5 * (1.0 + math.cos(math.pi * min(progress, 1.0)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+    else:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=total_opt_steps,
+        )
 
     best_score = (zero_shot_val["f1"], -zero_shot_val["loss"])
     best_state = collect_trainable_state(model)
@@ -981,6 +1004,10 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             "label_token_ids": label_token_ids,
             "max_length": args.max_length,
             "cua_layers": list(args.cua_layers),
+            "head_cua": use_head_cua,
+            "cua_block_size": args.cua_block_size,
+            "lr": float(args.lr),
+            "warmup_ratio": float(args.warmup_ratio),
             "train_noise_preset": args.train_noise_preset if use_nat else None,
             "train_noise_scale": float(args.train_noise_scale) if use_nat else 1.0,
             "train_noise_shots": (
@@ -1012,6 +1039,10 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         "label_token_ids": label_token_ids,
         "max_length": args.max_length,
         "cua_layers": list(args.cua_layers),
+        "head_cua": use_head_cua,
+        "cua_block_size": args.cua_block_size,
+        "lr": float(args.lr),
+        "warmup_ratio": float(args.warmup_ratio),
         "train_noise_preset": args.train_noise_preset if use_nat else None,
         "train_noise_scale": float(args.train_noise_scale) if use_nat else 1.0,
         "train_noise_shots": (
@@ -1132,11 +1163,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mode", choices=["regular", "cua", "both"], default="both")
     parser.add_argument("--cua-layers", type=int, nargs="+", default=list(DEFAULT_CUA_LAYERS))
+    parser.add_argument("--head-cua", action="store_true")
+    parser.add_argument("--cua-block-size", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--eval-batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=5e-3)
+    parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--max-length", type=int, default=256)
     parser.add_argument("--max-ram-gb", type=float, default=13.5)
