@@ -18,8 +18,9 @@ CONFIG_PATH = PROJECT_ROOT / "qwen35-config.json"
 config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 text_config = config["text_config"]
 
-# 4 late full_attention layers (right after post_attention_layernorm, before SwiGLUMLP)
-DEFAULT_CUA_LAYERS: tuple[int, ...] = (11, 15, 19, 23)
+# 7 late decoder layers (right after post_attention_layernorm, before SwiGLUMLP);
+# pair with quantum_cua head adapter (8 x 3,072 = 24,576 trainable params, 2Q blocks).
+DEFAULT_CUA_LAYERS: tuple[int, ...] = (11, 13, 15, 17, 19, 21, 23)
 
 
 def get_default_device() -> torch.device:

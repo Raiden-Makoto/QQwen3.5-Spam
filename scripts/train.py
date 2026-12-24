@@ -645,13 +645,16 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     if args.grad_accum < 1:
         raise ValueError(f"--grad-accum must be >= 1, got {args.grad_accum}")
 
+    resolved_lr = args.lr if args.lr is not None else (3e-2 if mode == "cua" else 5e-3)
+
     print(f"\n{'#' * 78}", flush=True)
     print(
-        f"RUN MODE: {mode.upper()}  |  layers={args.cua_layers}  |  epochs={args.epochs}  |  "
+        f"RUN MODE: {mode.upper()}  |  layers={args.cua_layers}  |  head_cua={bool(mode == 'cua' and args.head_cua)}  |  "
+        f"block={args.cua_block_size}  |  epochs={args.epochs}  |  "
         f"bs={args.batch_size}x{args.grad_accum}  |  max_len={args.max_length}  |  "
         f"ckpt={not args.no_grad_checkpointing}  |  pow2={not args.no_pow2_buckets}  |  "
         f"cache_prefix={args.cache_prefix}  |  empty_cache_every={args.empty_cache_every}  |  "
-        f"max_ram={args.max_ram_gb:.2f}GB  |  lr={args.lr}",
+        f"max_ram={args.max_ram_gb:.2f}GB  |  lr={resolved_lr}  |  warmup={args.warmup_ratio}",
         flush=True,
     )
     print(f"{'#' * 78}", flush=True)
@@ -851,7 +854,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     optimizer = torch.optim.AdamW(
         trainable_params,
-        lr=args.lr,
+        lr=resolved_lr,
         weight_decay=args.weight_decay,
     )
     total_opt_steps = max(args.epochs * steps_per_epoch, 1)
@@ -1006,7 +1009,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             "cua_layers": list(args.cua_layers),
             "head_cua": use_head_cua,
             "cua_block_size": args.cua_block_size,
-            "lr": float(args.lr),
+            "lr": float(resolved_lr),
             "warmup_ratio": float(args.warmup_ratio),
             "train_noise_preset": args.train_noise_preset if use_nat else None,
             "train_noise_scale": float(args.train_noise_scale) if use_nat else 1.0,
@@ -1163,17 +1166,17 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mode", choices=["regular", "cua", "both"], default="both")
     parser.add_argument("--cua-layers", type=int, nargs="+", default=list(DEFAULT_CUA_LAYERS))
-    parser.add_argument("--head-cua", action="store_true")
+    parser.add_argument("--head-cua", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--cua-block-size", type=int, default=4)
     parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--eval-batch-size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=5e-3)
+    parser.add_argument("--lr", type=float, default=None, help="Defaults to 3e-2 for cua, 5e-3 for regular.")
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
     parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--max-length", type=int, default=256)
-    parser.add_argument("--max-ram-gb", type=float, default=13.5)
+    parser.add_argument("--max-ram-gb", type=float, default=12.0)
     parser.add_argument("--no-grad-checkpointing", action="store_true")
     parser.add_argument("--no-pow2-buckets", action="store_true")
     parser.add_argument("--cache-prefix", action="store_true")
