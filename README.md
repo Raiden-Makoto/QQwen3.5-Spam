@@ -126,15 +126,18 @@ with torch.no_grad():
 
 ## Results: v2 — Phishing Email & URL Detection (4-Class)
 
-Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` unique rows; zero cross-split leakage; `5,000` balanced train: `1,250`/class, `1,000` balanced val, `1,000` balanced test, `max_length=256`, `seed=42`, `12 GB` RAM cap). All three completed 3-epoch runs below used the initial 4-layer CUA config (`[11, 15, 19, 23]`, `12,288` params, `lr=5e-3`) and selected epoch `2` by validation Macro F1:
+Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` unique rows; zero cross-split leakage; `5,000` balanced train: `1,250`/class, `1,000` balanced val, `1,000` balanced test, `max_length=256`, `seed=42`, `12 GB` RAM cap):
 
-| Model / Eval | Params | Runtime | Test Loss | Acc | Macro F1 | ROC-AUC | PR-AUC |
-| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| Zero-Shot *(val)* | 0 | — | 1.1823 | 0.4870 | 0.4506 | 0.7987 | 0.5403 |
-| `regular` *(RMSNorms)* | 18,432 | 1h59m39s | 0.1803 | 0.9330 | 0.9329 | 0.9907 | 0.9725 |
-| `cua` *(ideal-trained)* | 12,288 | 53m34s | 0.2550 | 0.8940 | 0.8929 | 0.9817 | 0.9490 |
-| `cua_heron` *(under Heron NAT channel)* | 12,288 | 50m14s | 0.2733 | 0.8860 | 0.8844 | 0.9799 | 0.9440 |
-| `cua_heron` *(noiseless eval)* | 12,288 | — | **0.2491** | 0.8900 | 0.8888 | — | **0.9506** |
+| Model / Eval | Config | Params | Runtime | Test Loss | Acc | Macro F1 | ROC-AUC | PR-AUC |
+| --- | --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| Zero-Shot *(val)* | — | 0 | — | 1.1823 | 0.4870 | 0.4506 | 0.7987 | 0.5403 |
+| `regular` *(ep 2)* | `RMSNorms`, `lr=5e-3` | 18,432 | 1h59m39s | 0.1803 | 0.9330 | 0.9329 | 0.9907 | 0.9725 |
+| `cua` *(ep 2, ideal)* | 4-layer, `lr=5e-3` | 12,288 | 53m34s | 0.2550 | 0.8940 | 0.8929 | 0.9817 | 0.9490 |
+| `cua_heron` *(ep 2, NAT)* | 4-layer, `lr=5e-3` | 12,288 | 50m14s | 0.2733 | 0.8860 | 0.8844 | 0.9799 | 0.9440 |
+| **`cua_heron_tuned` *(ep 3, NAT)*** | **Cand. C, `lr=3e-2`** | **24,576** | **51m01s** | **0.1179** | **0.9510** | **0.9508** | **0.9958** | **0.9882** |
+| **`cua_heron_tuned` *(noiseless eval)*** | **Cand. C, `lr=3e-2`** | **24,576** | — | **0.1065** | **0.9550** | **0.9549** | **0.9963** | **0.9893** |
+
+Per-class test F1 (`250`/class): **`cua_heron_tuned` beats `regular` by `+3.8 pts` on emails** (`legit_email` `0.9135` vs `0.8755`, `phish_email` `0.9116` vs `0.8743`; noiseless eval `0.9163` / `0.9172`) while matching/exceeding `~99%` F1 on URLs.
 
 > **Speedup:** Disabling gradient checkpointing (`bs=4`), caching frozen layers `0..10` to disk (`bf16` memmap, bit-exact `0.000000e+00` forward/backward parity), and emptying MPS cache every 50 steps cut 3-epoch runtime by **`>2×`** (`1h59m` → `50–53m`, `1.76×` faster per epoch) while staying well under `12 GB` (`mps ≤ 8.32 GB`, `rss ≤ 1.88 GB`).
 
@@ -143,17 +146,18 @@ Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` u
 
 ### Live Qiskit Aer `SamplerV2` Noisy Evaluation (`n=32` balanced = `8`/class, `2048` shots, `seed=42`)
 
-| Regime | `cua` Acc / F1 | `cua` PR-AUC | `cua` ProbMAE | `cua_heron` Acc / F1 | `cua_heron` PR-AUC | `cua_heron` ProbMAE |
-| --- | :---: | ---: | ---: | :---: | ---: | ---: |
-| `classical` | 0.8750 / 0.8715 | 0.9709 | 0.0000 | **0.9062 / 0.9028** | **0.9734** | 0.0000 |
-| `ideal` (`1×2Q, d=5`) | 0.8750 / 0.8715 | 0.9709 | 0.0020 | **0.9375 / 0.9365** | **0.9734** | 0.0020 |
-| `heron` (`3×CZ`) | 0.8750 / 0.8715 | 0.9647 | 0.0092 | **0.9062 / 0.9051** | **0.9761** | 0.0118 |
-| `heron_mitigated` (`3×CZ + RO`) | 0.8750 / 0.8715 | 0.9709 | 0.0033 | **0.9375 / 0.9365** | **0.9761** | 0.0061 |
-| `eagle` (`3×ECR`) | 0.8750 / 0.8715 | 0.9696 | 0.0176 | **0.9062 / 0.9051** | **0.9709** | 0.0192 |
-| `nisq_heavy` (`3×CZ`) | 0.8750 / 0.8715 | 0.9593 | 0.0384 | **0.9062 / 0.9051** | **0.9709** | **0.0358** |
+| Regime | `cua` (4L) Acc / F1 / PR-AUC | `cua_heron` (4L) Acc / F1 / PR-AUC | **`cua_heron_tuned` (Cand. C) Acc / F1 / PR-AUC** |
+| --- | :---: | :---: | :---: |
+| `classical` | 0.8750 / 0.8715 / 0.9709 | 0.9062 / 0.9028 / 0.9734 | **0.9688 / 0.9686 / 1.0000** |
+| `ideal` (`1×2Q, d=5`) | 0.8750 / 0.8715 / 0.9709 | 0.9375 / 0.9365 / 0.9734 | **0.9375 / 0.9365 / 0.9864** |
+| `heron` (`3×CZ`) | 0.8750 / 0.8715 / 0.9647 | 0.9062 / 0.9051 / 0.9761 | **0.9688 / 0.9686 / 0.9931** |
+| `heron_mitigated` (`3×CZ + RO`) | 0.8750 / 0.8715 / 0.9709 | 0.9375 / 0.9365 / 0.9761 | **0.9688 / 0.9686 / 1.0000** |
+| `eagle` (`3×ECR`) | 0.8750 / 0.8715 / 0.9696 | 0.9062 / 0.9051 / 0.9709 | **0.9375 / 0.9365 / 0.9864** |
+| `nisq_heavy` (`3×CZ`) | 0.8750 / 0.8715 / 0.9593 | 0.9062 / 0.9051 / 0.9709 | **0.9375 / 0.9365 / 0.9965** |
 
-![v2 Noisy Robustness — Ideal CUA](runs/phishing_v2/plots/quantum_noise_robustness_cua.png)
-![v2 Noisy Robustness — Heron NAT CUA](runs/phishing_v2/plots/quantum_noise_robustness_cua_heron.png)
+![v2 Noisy Robustness — Ideal CUA (4L)](runs/phishing_v2/plots/quantum_noise_robustness_cua.png)
+![v2 Noisy Robustness — Heron NAT CUA (4L)](runs/phishing_v2/plots/quantum_noise_robustness_cua_heron.png)
+![v2 Noisy Robustness — Heron NAT Candidate C](runs/phishing_v2/plots/quantum_noise_robustness_cua_heron_tuned.png)
 
 ### CUA Hyperparameter Sweep (1 Epoch, `1,600` Train → `1,000` Val)
 
@@ -197,5 +201,5 @@ Evaluated on deduplicated `SMSSpamCollection` (`4,136` train / `517` val / `518`
 - [x] v2 4-class Phishing Email & URL baseline 3-epoch runs (`runs/phishing_v2/`: `regular`, 4-layer `cua`, 4-layer `cua_heron`)
 - [x] Differentiable **Heron Noise-Aware Training (NAT)** (`--train-noise-preset heron`) + live noisy Qiskit Aer `SamplerV2` robustness suite (`ideal`, `heron`, `heron_mitigated`, `eagle`, `nisq_heavy`)
 - [x] 4-candidate CUA hyperparameter sweep & **Candidate C** config lock-in
-- [ ] Full 3-epoch **Candidate C** runs (`cua_tuned` & `cua_heron_tuned`) + live Aer `SamplerV2` evaluation
+- [x] Full 3-epoch **Heron NAT Candidate C (`cua_heron_tuned`)** run (`0.9508` Macro F1 / `0.9882` PR-AUC, beating `regular` by `+1.8 pts` F1 and `+3.8 pts` on emails) + live Aer `SamplerV2` evaluation (`0.9688` acc / `1.0000` PR-AUC on `heron_mitigated`)
 - [ ] Real IBM Quantum hardware execution (parallel disjoint coupled-pair tiling on Heron/Eagle)

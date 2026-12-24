@@ -1044,7 +1044,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         "cua_layers": list(args.cua_layers),
         "head_cua": use_head_cua,
         "cua_block_size": args.cua_block_size,
-        "lr": float(args.lr),
+        "lr": float(resolved_lr),
         "warmup_ratio": float(args.warmup_ratio),
         "train_noise_preset": args.train_noise_preset if use_nat else None,
         "train_noise_scale": float(args.train_noise_scale) if use_nat else 1.0,

@@ -16,12 +16,14 @@ MODE_DISPLAY = {
     "cua": "Qwen + CUA",
     "cua_heron": "Qwen + CUA (Heron NAT)",
     "cua_tuned": "Qwen + CUA (Tuned)",
+    "cua_heron_tuned": "Qwen + CUA (Heron NAT C)",
 }
 MODE_COLORS = {
-    "regular": "#2563EB",   # blue
-    "cua": "#7C3AED",       # violet
-    "cua_heron": "#059669", # emerald
-    "cua_tuned": "#D97706", # amber
+    "regular": "#2563EB",         # blue
+    "cua": "#7C3AED",             # violet
+    "cua_heron": "#059669",       # emerald
+    "cua_tuned": "#D97706",       # amber
+    "cua_heron_tuned": "#D97706", # amber
 }
 QUANTUM_COLOR = "#059669"  # emerald
 ZEROSHOT_COLOR = "#94A3B8" # slate
@@ -55,8 +57,8 @@ def load_runs(runs_dir: Path, modes: list[str] | None = None) -> dict[str, dict[
     if not discovered:
         raise FileNotFoundError(f"No metrics.json files found under {runs_dir}")
 
-    # Canonical ordering: regular, cua, cua_heron, cua_tuned, then alphabetical extras
-    order = ["regular", "cua", "cua_heron", "cua_tuned"]
+    # Canonical ordering: regular, cua, cua_heron, cua_tuned, cua_heron_tuned, then alphabetical extras
+    order = ["regular", "cua", "cua_heron", "cua_tuned", "cua_heron_tuned"]
     ordered_keys = [k for k in order if k in discovered] + sorted(
         k for k in discovered if k not in order
     )
@@ -88,8 +90,63 @@ def _annotate_points(
         )
 
 
+def _annotate_ranked_curves(
+    ax: plt.Axes,
+    series: list[tuple[list[int], list[float], str]],
+    min_gap_frac: float = 0.055,
+    y_bounds: tuple[float, float] | None = None,
+) -> None:
+    """Place non-overlapping numeric labels at each x-position sorted by y-value."""
+    if not series:
+        return
+    y_lo, y_hi = y_bounds if y_bounds is not None else ax.get_ylim()
+    span = max(y_hi - y_lo, 1e-6)
+    min_gap = span * min_gap_frac
+
+    all_xs = sorted({x for xs, _, _ in series for x in xs})
+    for x in all_xs:
+        pts: list[tuple[float, str]] = []
+        for xs, ys, color in series:
+            if x in xs:
+                idx = xs.index(x)
+                y = ys[idx]
+                if y == y:
+                    pts.append((y, color))
+        if not pts:
+            continue
+        pts.sort(key=lambda t: t[0])
+        # Push labels apart monotonically around their true values
+        placed = [p[0] for p in pts]
+        for k in range(1, len(placed)):
+            if placed[k] - placed[k - 1] < min_gap:
+                placed[k] = placed[k - 1] + min_gap
+        # Re-center the cluster slightly around the mean true y
+        shift = (sum(p[0] for p in pts) - sum(placed)) / len(placed)
+        placed = [min(max(v + shift, y_lo + span * 0.03), y_hi - span * 0.04) for v in placed]
+        # Second forward pass to enforce min_gap after clamping
+        for k in range(1, len(placed)):
+            if placed[k] - placed[k - 1] < min_gap:
+                placed[k] = min(placed[k - 1] + min_gap, y_hi - span * 0.03)
+        for k in range(len(placed) - 2, -1, -1):
+            if placed[k + 1] - placed[k] < min_gap:
+                placed[k] = max(placed[k + 1] - min_gap, y_lo + span * 0.03)
+
+        for (true_y, color), label_y in zip(pts, placed):
+            ax.annotate(
+                f"{true_y:.3f}",
+                (x, label_y),
+                ha="center",
+                va="center",
+                fontsize=7.3,
+                color=color,
+                fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.86),
+                zorder=8,
+            )
+
+
 def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8.8), dpi=200)
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2), dpi=200)
     ax_loss, ax_f1, ax_auc, ax_acc = axes.ravel()
 
     first_data = next(iter(runs.values()))
@@ -103,6 +160,11 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
 
     max_epoch = 1
     all_acc_vals: list[float] = []
+    loss_series: list[tuple[list[int], list[float], str]] = []
+    f1_series: list[tuple[list[int], list[float], str]] = []
+    pr_series: list[tuple[list[int], list[float], str]] = []
+    acc_series: list[tuple[list[int], list[float], str]] = []
+
     for i, (mode, data) in enumerate(runs.items()):
         color = _mode_color(mode, i)
         label = _mode_label(mode, data.get("trainable_params"))
@@ -126,95 +188,35 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
         # (0, 0) Loss
         ax_loss.plot(epochs, val_loss, marker="o", linewidth=2.2, color=color, label=f"{label} val")
         ax_loss.plot(
-            train_epochs, train_loss, marker="s", linestyle="--", linewidth=1.8, alpha=0.8,
+            train_epochs, train_loss, marker="s", linestyle="--", linewidth=1.6, alpha=0.72,
             color=color, label=f"{label} train",
         )
         if best_ep in epochs:
             bi = epochs.index(best_ep)
-            ax_loss.scatter([best_ep], [val_loss[bi]], s=180, marker="*", color="#F59E0B", edgecolor="black", zorder=6)
-        _annotate_points(
-            ax_loss,
-            epochs[:1],
-            val_loss[:1],
-            color,
-            dy=(9 if i == 0 else (20 if i == 1 else -14)),
-            va=("bottom" if i < 2 else "top"),
-        )
-        _annotate_points(
-            ax_loss,
-            epochs[1:],
-            val_loss[1:],
-            color,
-            dy=(-12 if i == 0 else (10 if i == 1 else 22)),
-            va=("top" if i == 0 else "bottom"),
-        )
+            ax_loss.scatter([best_ep], [val_loss[bi]], s=170, marker="*", color="#F59E0B", edgecolor="black", zorder=6)
+        loss_series.append((epochs, val_loss, color))
 
         # (0, 1) F1
         ax_f1.plot(epochs, val_f1, marker="o", linewidth=2.2, color=color, label=label)
         if best_ep in epochs:
             bi = epochs.index(best_ep)
             ax_f1.scatter(
-                [best_ep], [val_f1[bi]], s=190, marker="*", color="#F59E0B",
+                [best_ep], [val_f1[bi]], s=180, marker="*", color="#F59E0B",
                 edgecolor="black", zorder=6, label=f"Best epoch ({mode}: ep {best_ep})",
             )
-        _annotate_points(
-            ax_f1,
-            epochs[:1],
-            val_f1[:1],
-            color,
-            dy=(-10 if i < 2 else 10),
-            va=("top" if i < 2 else "bottom"),
-        )
-        _annotate_points(
-            ax_f1,
-            epochs[1:],
-            val_f1[1:],
-            color,
-            dy=(10 if i == 0 else (-11 if i == 1 else -23)),
-            va=("bottom" if i == 0 else "top"),
-        )
+        f1_series.append((epochs, val_f1, color))
 
         # (1, 0) PR-AUC & ROC-AUC
         ax_auc.plot(epochs, val_pr, marker="o", linewidth=2.2, color=color, label=f"{label} PR-AUC")
         ax_auc.plot(
-            epochs, val_roc, marker="^", linestyle="--", linewidth=1.8, alpha=0.8,
+            epochs, val_roc, marker="^", linestyle="--", linewidth=1.6, alpha=0.72,
             color=color, label=f"{label} ROC-AUC",
         )
-        _annotate_points(
-            ax_auc,
-            epochs[:1],
-            val_pr[:1],
-            color,
-            dy=(-10 if i < 2 else 10),
-            va=("top" if i < 2 else "bottom"),
-        )
-        _annotate_points(
-            ax_auc,
-            epochs[1:],
-            val_pr[1:],
-            color,
-            dy=(-12 if i == 0 else (10 if i == 1 else 22)),
-            va=("top" if i == 0 else "bottom"),
-        )
+        pr_series.append((epochs, val_pr, color))
 
         # (1, 1) Accuracy
         ax_acc.plot(epochs, val_acc, marker="o", linewidth=2.2, color=color, label=label)
-        _annotate_points(
-            ax_acc,
-            epochs[:1],
-            val_acc[:1],
-            color,
-            dy=(-10 if i < 2 else 10),
-            va=("top" if i < 2 else "bottom"),
-        )
-        _annotate_points(
-            ax_acc,
-            epochs[1:],
-            val_acc[1:],
-            color,
-            dy=(9 if i == 0 else (-10 if i == 1 else -22)),
-            va=("bottom" if i == 0 else "top"),
-        )
+        acc_series.append((epochs, val_acc, color))
 
     f1_ylabel = "Macro F1 Score" if num_classes > 2 else "F1 Score (Spam)"
     for ax, title, ylabel in [
@@ -227,19 +229,29 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
         ax.set_xlabel("Epoch")
         ax.set_ylabel(ylabel)
         ax.set_xticks(list(range(0, max_epoch + 1)))
-        ax.set_xlim(-0.25, max_epoch + 0.25)
+        ax.set_xlim(-0.30, max_epoch + 0.30)
         ax.grid(True, alpha=0.4)
 
-    ax_loss.set_ylim(bottom=-0.08, top=max(ax_loss.get_ylim()[1] * 1.14, 0.2))
-    ax_f1.set_ylim(-0.14, 1.12)
-    ax_auc.set_ylim(-0.04, 1.12)
+    loss_bounds = (-0.08, max(ax_loss.get_ylim()[1] * 1.14, 0.2))
+    f1_bounds = (-0.05, 1.14)
+    auc_bounds = (-0.04, 1.14)
     min_acc = min(all_acc_vals) if all_acc_vals else 0.0
-    ax_acc.set_ylim(max(0.0, min_acc - 0.08), 1.03)
+    acc_bounds = (max(0.0, min_acc - 0.09), 1.07)
 
-    ax_loss.legend(fontsize=8.5, loc="upper right")
-    ax_f1.legend(fontsize=8.5, loc="lower right")
-    ax_auc.legend(fontsize=8.5, loc="lower right")
-    ax_acc.legend(fontsize=8.5, loc="lower right")
+    ax_loss.set_ylim(*loss_bounds)
+    ax_f1.set_ylim(*f1_bounds)
+    ax_auc.set_ylim(*auc_bounds)
+    ax_acc.set_ylim(*acc_bounds)
+
+    _annotate_ranked_curves(ax_loss, loss_series, min_gap_frac=0.062, y_bounds=loss_bounds)
+    _annotate_ranked_curves(ax_f1, f1_series, min_gap_frac=0.062, y_bounds=f1_bounds)
+    _annotate_ranked_curves(ax_auc, pr_series, min_gap_frac=0.062, y_bounds=auc_bounds)
+    _annotate_ranked_curves(ax_acc, acc_series, min_gap_frac=0.062, y_bounds=acc_bounds)
+
+    ax_loss.legend(fontsize=7.6, loc="upper right")
+    ax_f1.legend(fontsize=7.6, loc="lower right")
+    ax_auc.legend(fontsize=7.6, loc="lower right")
+    ax_acc.legend(fontsize=7.6, loc="lower right")
 
     fig.suptitle(
         f"QQwen3.5-2B-Base — {ds_title} Training Curves",
@@ -361,7 +373,7 @@ def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
             cmap = "Blues"
         elif mode == "cua_heron":
             cmap = "Greens"
-        elif mode == "cua_tuned":
+        elif mode in ("cua_tuned", "cua_heron_tuned"):
             cmap = "Oranges"
         else:
             cmap = "Purples"
