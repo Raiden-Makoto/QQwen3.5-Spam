@@ -9,15 +9,15 @@ Text-only PyTorch implementation of `Qwen/Qwen3.5-2B-Base` (skipping the 331M vi
 input_ids (B, S)
   └─> embed_tokens          # Embedding [248320, 2048]
         └─> DecoderStack    # 24 layers: ([3x GatedDeltaNet + 1x GatedGQA] x 6)
-              │             #   in-block CUAs at layers (11, 15, 19, 23):
+              │             #   in-block CUAs at layers (11, 13, 15, 17, 19, 21, 23):
               │             #   post_attention_layernorm -> mlp_cua -> SwiGLUMLP
               └─> norm      # zero-centered RMSNorm [2048]
                     └─> last non-padding token  (B, 2048)
-                          └─> quantum_cua       # optional head hook (default: nn.Identity)
+                          └─> quantum_cua       # head CUA (enabled by default in train.py)
                                 └─> lm_head     # tied with embed_tokens -> (B, 248320)
 ```
 
-- **Parameters:** `1,881,825,088` (`1.88B`) frozen text backbone (`3.51 GiB` in `bfloat16`, with `A_log` & `linear_attn.norm.weight` kept in `float32`) + **`12,288` trainable CUA parameters** (`4 × 3,072`, `float32`).
+- **Parameters:** `1,881,825,088` (`1.88B`) frozen text backbone (`3.51 GiB` in `bfloat16`, with `A_log` & `linear_attn.norm.weight` kept in `float32`) + **`24,576` trainable CUA parameters** in the locked **Candidate C** config (`7` in-block + `1` head = `8 × 3,072`, `float32`, 2-qubit `SO(4)` blocks).
 - **Dimensions:** `hidden_size=2048`, `intermediate_size=6144` (`silu`), `vocab_size=248320`, `max_position_embeddings=262144`.
 - **Hybrid attention (`full_attention_interval=4`):**
   - 18 `linear_attention` layers (`GatedDeltaNet`: 16 K/V heads × 128, causal depthwise `conv1d` kernel 4, `float32` recurrent state).
@@ -84,19 +84,19 @@ python3 scripts/inspect_config.py --expand-layers  # print all 24 layers individ
 Train `regular`, ideal `cua`, and Heron noise-aware `cua_heron` on `phishing_v2` (with fast frozen-prefix caching, no checkpointing, and reduced MPS cache emptying — `>2×` faster wall-clock while staying under `12 GB`):
 
 ```bash
-# Train regular baseline or ideal CUA (5,000 balanced train / 1,000 val / 1,000 test, 3 epochs)
+# Train locked Candidate C ideal CUA (layers [11,13,15,17,19,21,23] + head CUA,
+# 24,576 params, default lr=3e-2, 5% warmup, max RAM 12.0 GB)
 caffeinate -i .venv/bin/python scripts/train.py \
-  --dataset phishing_v2 --mode cua --epochs 3 \
+  --dataset phishing_v2 --mode cua --run-name cua_tuned --epochs 3 \
   --max-train-samples 5000 --max-eval-samples 1000 --balanced-subset \
-  --batch-size 4 --grad-accum 4 --max-length 256 --lr 5e-3 --max-ram-gb 12.0 \
-  --no-grad-checkpointing --cache-prefix --empty-cache-every 50
+  --no-grad-checkpointing --cache-prefix --empty-cache-every 50 --output-dir runs/phishing_v2
 
-# Train Heron noise-aware CUA (reuses runs/phishing_v2/prefix_cache/)
+# Train locked Candidate C Heron noise-aware CUA (reuses runs/phishing_v2/prefix_cache/)
 caffeinate -i .venv/bin/python scripts/train.py \
-  --dataset phishing_v2 --mode cua --train-noise-preset heron --train-noise-shots 2048 \
-  --epochs 3 --max-train-samples 5000 --max-eval-samples 1000 --balanced-subset \
-  --batch-size 4 --grad-accum 4 --max-length 256 --lr 5e-3 --max-ram-gb 12.0 \
-  --no-grad-checkpointing --cache-prefix --empty-cache-every 50
+  --dataset phishing_v2 --mode cua --run-name cua_heron_tuned \
+  --train-noise-preset heron --train-noise-shots 2048 --epochs 3 \
+  --max-train-samples 5000 --max-eval-samples 1000 --balanced-subset \
+  --no-grad-checkpointing --cache-prefix --empty-cache-every 50 --output-dir runs/phishing_v2
 
 # Evaluate trained CUA checkpoint under realistic superconducting QPU noise
 caffeinate -i .venv/bin/python scripts/eval_quantum.py \
@@ -109,14 +109,15 @@ Load pretrained text-only weights and toggle realistic noisy `SamplerV2` inferen
 
 ```python
 import torch
-from layers.misc import make_noisy_sampler
+from layers.misc import CayleyUnitaryAdapter, make_noisy_sampler
 from model import QQwen3_5
 
-model = QQwen3_5.from_pretrained("Qwen/Qwen3.5-2B-Base")
+# Locked Candidate C defaults: layers (11, 13, 15, 17, 19, 21, 23) + head CUA (24,576 params)
+model = QQwen3_5.from_pretrained("Qwen/Qwen3.5-2B-Base", quantum_cua=CayleyUnitaryAdapter())
 model.eval()
 enc = model.tokenizer("The capital of France is", return_tensors="pt")
 
-# Switch all 4 in-block CUAs to IBM Heron r2 noisy SamplerV2 (+ readout mitigation)
+# Switch all 8 CUAs (7 in-block + 1 head) to IBM Heron r2 noisy SamplerV2 (+ readout mitigation)
 q_cfg = make_noisy_sampler(preset="heron", shots=2048, readout_mitigation=True)
 model.set_quantum_mode(True, quantum_last_token_only=True, **q_cfg["cua_kwargs"])
 with torch.no_grad():
@@ -125,7 +126,7 @@ with torch.no_grad():
 
 ## Results: v2 — Phishing Email & URL Detection (4-Class)
 
-Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` unique rows; zero cross-split leakage; `5,000` balanced train: `1,250`/class, `1,000` balanced val, `1,000` balanced test, `max_length=256`, `seed=42`, `12 GB` RAM cap). All three models selected epoch `2` by validation Macro F1:
+Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` unique rows; zero cross-split leakage; `5,000` balanced train: `1,250`/class, `1,000` balanced val, `1,000` balanced test, `max_length=256`, `seed=42`, `12 GB` RAM cap). All three completed 3-epoch runs below used the initial 4-layer CUA config (`[11, 15, 19, 23]`, `12,288` params, `lr=5e-3`) and selected epoch `2` by validation Macro F1:
 
 | Model / Eval | Params | Runtime | Test Loss | Acc | Macro F1 | ROC-AUC | PR-AUC |
 | --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
@@ -154,6 +155,19 @@ Evaluated on deduplicated `cybersectony/PhishingEmailDetectionv2.0` (`194,870` u
 ![v2 Noisy Robustness — Ideal CUA](runs/phishing_v2/plots/quantum_noise_robustness_cua.png)
 ![v2 Noisy Robustness — Heron NAT CUA](runs/phishing_v2/plots/quantum_noise_robustness_cua_heron.png)
 
+### CUA Hyperparameter Sweep (1 Epoch, `1,600` Train → `1,000` Val)
+
+Checkpoint diagnostics showed the initial `cua` run under-rotated (`rms(theta) = 0.11–0.14`, `max |theta| ≤ 0.49`) and lacked a final head CUA (where `regular`'s `norm.weight` had its largest update, `delta_rms=0.2910`). A 1-epoch cached-prefix sweep (`5%` warmup, `max_ram=12.0 GB`) found:
+
+| Candidate | Config | Params | Val Loss | Val Acc | Val Macro F1 | Val PR-AUC | `theta` RMS / Max | Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| **A** | `[11,15,19,21,23]` + head, 2Q, `lr=2e-2` | 18,432 | 0.2294 | 0.9070 | 0.9067 | 0.9564 | `0.12 / 0.52` | 5.6m |
+| **B** | `[11,15,19,21,23]` + head, 2Q, `lr=5e-2` | 18,432 | 0.2454 | 0.9030 | 0.9027 | 0.9493 | `0.29 / 1.19` | 5.6m |
+| **C (Locked)** | `[11,13,15,17,19,21,23]` + head, 2Q, `lr=3e-2` | 24,576 | **0.1939** | **0.9200** | **0.9197** | **0.9687** | `0.18 / 0.72` | 6.1m |
+| **D** | `[11,15,19,23]` + head, 3Q (`block=8`), `lr=3e-2` | 35,840 | 0.1779 | 0.9370 | 0.9369 | 0.9755 | `0.19 / 0.72` | 5.6m |
+
+Candidate **C** was locked in as the default config: it already beats 3-epoch `regular`'s best validation PR-AUC (`0.9687` vs. `0.9672`) on 1/9th the training updates while keeping shallow **2-qubit (`3×CZ`, depth ~25)** circuits to avoid deeper 3-qubit gate-noise degradation on real QPU hardware.
+
 ## Results: v1 — UCI SMS Spam (Binary Archive)
 
 Evaluated on deduplicated `SMSSpamCollection` (`4,136` train / `517` val / `518` test, `3` epochs): `regular` achieved test F1 `0.9630` / PR-AUC `0.9958`; `cua` achieved test F1 `0.9552` / PR-AUC `0.9929`. Live Aer `SamplerV2` robustness on `runs/sms_spam/cua/best_trainable.pt` (`n=32` balanced, `2048` shots, `seed=42`):
@@ -167,7 +181,9 @@ Evaluated on deduplicated `SMSSpamCollection` (`4,136` train / `517` val / `518`
 | `eagle` (ECR) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9980 | 0.0129 | 3 / 23 |
 | `nisq_heavy` (CZ) | 1.0000 | 1.0000 | 1.0000 | 100.0% | 0.9949 | 0.0405 | 3 / 23 |
 
-See `runs/sms_spam/plots/` for v1 training curves, test summary, and noise-robustness plots.
+![v1 Training Curves](runs/sms_spam/plots/training_curves.png)
+![v1 Test Summary](runs/sms_spam/plots/test_summary.png)
+![v1 Noisy Robustness](runs/sms_spam/plots/quantum_noise_robustness.png)
 
 ## Status
 
@@ -176,8 +192,10 @@ See `runs/sms_spam/plots/` for v1 training curves, test summary, and noise-robus
 - [x] `DecoderLayer` & 24-layer `DecoderStack` (all 318 layer tensors load with `strict=True`, gradient checkpointing & sliceable prefix execution)
 - [x] End-to-end `QQwen3_5` loader & logit parity vs. HuggingFace `Qwen3_5ForCausalLM` (`cos > 0.9999`, exact top-5 match)
 - [x] Apple Silicon **MPS** backend + **`HybridCache`** (`28.28 tok/s`, `4.28×` faster than uncached MPS) + frozen-prefix `bf16` disk caching (`>2×` faster training, bit-exact `0.0` parity)
-- [x] In-block **`CayleyUnitaryAdapter`** (`layers (11, 15, 19, 23)`, `12,288` trainable params, step-0 exact identity)
+- [x] In-block + head **`CayleyUnitaryAdapter`** locked to **Candidate C** (`layers (11, 13, 15, 17, 19, 21, 23)` + `quantum_cua`, `24,576` trainable params, 2-qubit `SO(4)`, default `lr=3e-2`, `5%` warmup)
 - [x] v1 UCI SMS Spam 3-epoch runs (`runs/sms_spam/`) & noisy Aer evaluation
-- [x] v2 4-class Phishing Email & URL 3-epoch runs (`runs/phishing_v2/`: `regular`, `cua`, `cua_heron`)
+- [x] v2 4-class Phishing Email & URL baseline 3-epoch runs (`runs/phishing_v2/`: `regular`, 4-layer `cua`, 4-layer `cua_heron`)
 - [x] Differentiable **Heron Noise-Aware Training (NAT)** (`--train-noise-preset heron`) + live noisy Qiskit Aer `SamplerV2` robustness suite (`ideal`, `heron`, `heron_mitigated`, `eagle`, `nisq_heavy`)
+- [x] 4-candidate CUA hyperparameter sweep & **Candidate C** config lock-in
+- [ ] Full 3-epoch **Candidate C** runs (`cua_tuned` & `cua_heron_tuned`) + live Aer `SamplerV2` evaluation
 - [ ] Real IBM Quantum hardware execution (parallel disjoint coupled-pair tiling on Heron/Eagle)
