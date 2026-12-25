@@ -17,20 +17,32 @@ MODE_DISPLAY = {
     "cua_heron": "Qwen + CUA (Heron NAT)",
     "cua_tuned": "Qwen + CUA (Tuned)",
     "cua_heron_tuned": "Qwen + CUA (Heron NAT C)",
+    "text_regular": "URL-Only (Regular)",
+    "text_cua_heron": "URL-Only (Heron NAT)",
+    "vision_regular": "Screenshot-Only (Regular)",
+    "vision_cua_heron": "Screenshot-Only (Heron NAT)",
+    "multimodal_regular": "Multimodal (Regular)",
+    "multimodal_cua_heron": "Multimodal (Heron NAT)",
 }
 MODE_COLORS = {
-    "regular": "#2563EB",         # blue
-    "cua": "#7C3AED",             # violet
-    "cua_heron": "#059669",       # emerald
-    "cua_tuned": "#D97706",       # amber
-    "cua_heron_tuned": "#D97706", # amber
+    "regular": "#2563EB",            # blue
+    "cua": "#7C3AED",                # violet
+    "cua_heron": "#059669",          # emerald
+    "cua_tuned": "#D97706",          # amber
+    "cua_heron_tuned": "#D97706",    # amber
+    "text_regular": "#60A5FA",       # light blue
+    "text_cua_heron": "#2563EB",     # blue
+    "vision_regular": "#A78BFA",     # light violet
+    "vision_cua_heron": "#7C3AED",   # violet
+    "multimodal_regular": "#FBBF24", # light amber
+    "multimodal_cua_heron": "#059669", # emerald
 }
 QUANTUM_COLOR = "#059669"  # emerald
 ZEROSHOT_COLOR = "#94A3B8" # slate
 
 
 def _mode_label(mode: str, trainable_params: int | None = None) -> str:
-    base = MODE_DISPLAY.get(mode, mode.upper())
+    base = MODE_DISPLAY.get(mode, mode.replace("_", " ").title())
     if trainable_params is None:
         return base
     return f"{base} ({trainable_params:,} params)"
@@ -193,7 +205,9 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
         ax_acc.plot(epochs, val_acc, marker="o", linewidth=2.2, color=color, label=label)
         acc_series.append((epochs, val_acc, color))
 
-    f1_ylabel = "Macro F1 Score" if num_classes > 2 else "F1 Score (Spam)"
+    short_names = list(first_data.get("short_class_names", ["Ham", "Spam"]))
+    pos_label = short_names[1] if len(short_names) > 1 else "Positive"
+    f1_ylabel = "Macro F1 Score" if num_classes > 2 else f"F1 Score ({pos_label})"
     for ax, title, ylabel in [
         (ax_loss, "Loss vs. Epoch", "Weighted Cross-Entropy Loss"),
         (ax_f1, "Validation F1 vs. Epoch", f1_ylabel),

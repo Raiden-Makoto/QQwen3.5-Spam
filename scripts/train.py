@@ -27,6 +27,7 @@ import torch # type: ignore
 import torch.nn as nn # type: ignore
 import torch.nn.functional as F # type: ignore
 from torch.utils.data import DataLoader, Dataset, Sampler, Subset # type: ignore
+from transformers import AutoTokenizer # type: ignore
 
 from data import (
     ManifestDataset,
@@ -234,6 +235,7 @@ class CachedPrefixDataset(Dataset):
         self.hidden_size: int = int(meta["hidden_size"])
         self.total_tokens: int = int(meta["total_tokens"])
         self.fingerprint: dict[str, Any] = dict(meta["fingerprint"])
+        self.position_ids: torch.Tensor | None = meta.get("position_ids", None)
         self._memmap: np.memmap | None = None
 
     def _get_memmap(self) -> np.memmap:
@@ -255,7 +257,10 @@ class CachedPrefixDataset(Dataset):
         length = self.lengths[idx]
         arr = np.array(mm[start : start + length], copy=True)
         h = torch.from_numpy(arr).view(torch.bfloat16)
-        return {"hidden_states": h, "label": self.labels[idx]}
+        item: dict[str, Any] = {"hidden_states": h, "label": self.labels[idx]}
+        if self.position_ids is not None:
+            item["position_ids"] = self.position_ids[:, start : start + length].to(torch.long)
+        return item
 
 
 class CachedPrefixCollator:
@@ -286,14 +291,25 @@ class CachedPrefixCollator:
         hidden = torch.zeros((B, target_len, H), dtype=torch.bfloat16)
         mask = torch.zeros((B, target_len), dtype=torch.long)
         labels = torch.tensor([item["label"] for item in batch], dtype=torch.long)
+        has_pos = "position_ids" in batch[0]
+        pos = torch.zeros((3, B, target_len), dtype=torch.long) if has_pos else None
 
         for b, item in enumerate(batch):
             h = item["hidden_states"]
             L = h.shape[0]
             hidden[b, target_len - L :, :] = h
             mask[b, target_len - L :] = 1
+            if pos is not None:
+                pos[:, b, target_len - L :] = item["position_ids"]
 
-        return {"hidden_states": hidden, "attention_mask": mask, "labels": labels}
+        out: dict[str, torch.Tensor] = {
+            "hidden_states": hidden,
+            "attention_mask": mask,
+            "labels": labels,
+        }
+        if pos is not None:
+            out["position_ids"] = pos
+        return out
 
 
 @torch.no_grad()
@@ -345,6 +361,7 @@ def build_or_load_prefix_cache(
     offsets: list[int] = []
     lengths: list[int] = []
     labels: list[int] = []
+    pos_chunks: list[torch.Tensor] = []
     total_tokens = 0
     hidden_size = 0
     t0 = time.perf_counter()
@@ -354,13 +371,17 @@ def build_or_load_prefix_cache(
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
             batch_labels = batch["labels"].tolist()
-            h_out = model.forward_prefix(
+            h_out, pos_out = model.forward_prefix(
                 input_ids,
                 attention_mask=attention_mask,
                 end_layer=start_layer,
+                pixel_values=batch.get("pixel_values"),
+                image_grid_thw=batch.get("image_grid_thw"),
+                return_position_ids=True,
             )
             h_cpu = h_out.detach().to(device="cpu", dtype=torch.bfloat16)
             mask_cpu = attention_mask.to(device="cpu", dtype=torch.bool)
+            pos_cpu = pos_out.detach().to(device="cpu", dtype=torch.int32)
             hidden_size = int(h_cpu.shape[-1])
 
             for b in range(h_cpu.shape[0]):
@@ -370,6 +391,8 @@ def build_or_load_prefix_cache(
                 offsets.append(total_tokens)
                 lengths.append(L)
                 labels.append(int(batch_labels[b]))
+                if pos_cpu.ndim == 3:
+                    pos_chunks.append(pos_cpu[:, b, mask_cpu[b]].contiguous())
                 total_tokens += L
 
             rss_gb, mps_gb = get_memory_gb(model.device)
@@ -382,6 +405,7 @@ def build_or_load_prefix_cache(
     _sync_device(model.device)
     _empty_device_cache(model.device)
     tmp_bin.replace(bin_path)
+    position_ids_all = torch.cat(pos_chunks, dim=1) if pos_chunks else None
     torch.save(
         {
             "offsets": offsets,
@@ -389,6 +413,7 @@ def build_or_load_prefix_cache(
             "labels": labels,
             "hidden_size": hidden_size,
             "total_tokens": total_tokens,
+            "position_ids": position_ids_all,
             "fingerprint": fingerprint,
         },
         meta_path,
@@ -457,6 +482,9 @@ def evaluate(
         attention_mask = batch["attention_mask"]
         labels = batch["labels"]
         primary = batch["hidden_states"] if use_cached else batch["input_ids"]
+        position_ids = batch.get("position_ids")
+        pixel_values = batch.get("pixel_values")
+        image_grid_thw = batch.get("image_grid_thw")
 
         if max_samples is not None and max_samples > 0:
             remaining = max_samples - total_seen
@@ -466,15 +494,34 @@ def evaluate(
                 primary = primary[:remaining]
                 attention_mask = attention_mask[:remaining]
                 labels = labels[:remaining]
+                if position_ids is not None:
+                    position_ids = (
+                        position_ids[:, :remaining]
+                        if position_ids.ndim == 3
+                        else position_ids[:remaining]
+                    )
+                if image_grid_thw is not None:
+                    image_grid_thw = image_grid_thw[:remaining]
+                    if pixel_values is not None:
+                        n_patches = int(image_grid_thw.prod(dim=-1).sum().item())
+                        pixel_values = pixel_values[:n_patches]
 
         labels_dev = labels.to(device)
         if use_cached:
             assert prefix_start_layer is not None
             logits = model.forward_from_layer(
-                primary, start_layer=prefix_start_layer, attention_mask=attention_mask
+                primary,
+                start_layer=prefix_start_layer,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
             )
         else:
-            logits = model(primary, attention_mask=attention_mask)
+            logits = model(
+                primary,
+                attention_mask=attention_mask,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+            )
         class_logits = logits[:, tok_ids].float()
         loss = F.cross_entropy(class_logits, labels_dev, weight=class_weights, reduction="sum")
         probs = F.softmax(class_logits, dim=-1)
@@ -605,9 +652,32 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
 
     resolved_lr = args.lr if args.lr is not None else (3e-2 if mode == "cua" else 5e-3)
 
+    set_seed(args.seed)
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3.5-2B-Base", local_files_only=True)
+    bundle = build_dataloaders_from_dir(
+        args.data_dir,
+        tokenizer,
+        batch_size=args.batch_size,
+        eval_batch_size=args.eval_batch_size,
+        max_length=args.max_length,
+        seed=args.seed,
+        max_train_samples=args.max_train_samples,
+        max_val_samples=args.max_eval_samples,
+        max_test_samples=args.max_eval_samples,
+        balanced_subset=args.balanced_subset,
+        balanced_sampling=args.balanced_sampling,
+        pad_to_power_of_two=not args.no_pow2_buckets,
+        modality=args.modality,
+        image_size=tuple(args.image_size),
+    )
+    resolved_modality: str = str(bundle.get("modality", "text"))
+    resolved_image_size: list[int] | None = bundle.get("image_size")
+    use_vision = resolved_modality in ("vision", "multimodal")
+
     print(f"\n{'#' * 78}", flush=True)
     print(
-        f"RUN MODE: {mode.upper()}  |  layers={args.cua_layers}  |  head_cua={bool(mode == 'cua' and args.head_cua)}  |  "
+        f"RUN MODE: {mode.upper()}  |  modality={resolved_modality}  |  image_size={resolved_image_size}  |  "
+        f"layers={args.cua_layers}  |  head_cua={bool(mode == 'cua' and args.head_cua)}  |  "
         f"block={args.cua_block_size}  |  epochs={args.epochs}  |  "
         f"bs={args.batch_size}x{args.grad_accum}  |  max_len={args.max_length}  |  "
         f"ckpt={not args.no_grad_checkpointing}  |  pow2={not args.no_pow2_buckets}  |  "
@@ -617,7 +687,6 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     )
     print(f"{'#' * 78}", flush=True)
 
-    set_seed(args.seed)
     want_mps = (args.device == "mps") or (args.device is None and torch.backends.mps.is_available())
     if want_mps:
         configure_mps_memory_limit(args.max_ram_gb)
@@ -634,6 +703,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         cua_layers=cua_layers,
         cua_kwargs=cua_kwargs,
         quantum_cua=quantum_cua,
+        with_vision=use_vision,
         local_files_only=True,
         device=args.device,
     )
@@ -642,7 +712,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     rss0, mps0 = get_memory_gb(model.device)
     print(
         f"Loaded model on {model.device} in {time.perf_counter() - t_load:.2f}s "
-        f"(rss={rss0:.2f}GB mps={mps0:.2f}GB)",
+        f"(with_vision={use_vision}, rss={rss0:.2f}GB mps={mps0:.2f}GB)",
         flush=True,
     )
 
@@ -671,20 +741,6 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         trainable_desc = f"float32 RMSNorms ({len(trainable_names)} tensors)"
     print(f"Trainable: {trainable_count:,} params ({trainable_desc})", flush=True)
 
-    bundle = build_dataloaders_from_dir(
-        args.data_dir,
-        model.tokenizer,
-        batch_size=args.batch_size,
-        eval_batch_size=args.eval_batch_size,
-        max_length=args.max_length,
-        seed=args.seed,
-        max_train_samples=args.max_train_samples,
-        max_val_samples=args.max_eval_samples,
-        max_test_samples=args.max_eval_samples,
-        balanced_subset=args.balanced_subset,
-        balanced_sampling=args.balanced_sampling,
-        pad_to_power_of_two=not args.no_pow2_buckets,
-    )
     train_loader = (
         bundle["train"]
         if args.balanced_sampling
@@ -705,14 +761,19 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     first_grad_layer = model.decoder.first_trainable_layer()
     if args.cache_prefix and first_grad_layer > 0 and not args.balanced_sampling:
         prefix_start_layer = first_grad_layer
-        cache_dir = output_dir / "prefix_cache"
-        base_fp = {
+        cache_dir = output_dir / (
+            "prefix_cache" if resolved_modality == "text" else f"prefix_cache_{resolved_modality}"
+        )
+        base_fp: dict[str, Any] = {
             "dataset": dataset_name,
             "start_layer": prefix_start_layer,
             "max_length": args.max_length,
             "seed": args.seed,
             "balanced_subset": bool(args.balanced_subset),
         }
+        if not (resolved_modality == "text" and dataset_name == "phishing_v2"):
+            base_fp["modality"] = resolved_modality
+            base_fp["image_size"] = resolved_image_size
         train_cache = build_or_load_prefix_cache(
             model=model,
             source_loader=train_loader,
@@ -824,10 +885,16 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
                     batch["hidden_states"],
                     start_layer=prefix_start_layer,
                     attention_mask=batch["attention_mask"],
+                    position_ids=batch.get("position_ids"),
                 )
             else:
                 batch_shape = tuple(batch["input_ids"].shape)
-                logits = model(batch["input_ids"], attention_mask=batch["attention_mask"])
+                logits = model(
+                    batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                    pixel_values=batch.get("pixel_values"),
+                    image_grid_thw=batch.get("image_grid_thw"),
+                )
             class_logits = logits[:, label_token_ids].float()
             labels = batch["labels"].to(model.device)
             loss = F.cross_entropy(class_logits, labels, weight=class_weights)
@@ -928,6 +995,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             "run_name": run_name,
             "dataset": dataset_name,
             "data_dir": str(args.data_dir),
+            "modality": resolved_modality,
+            "image_size": resolved_image_size,
             "num_classes": num_classes,
             "class_names": class_names,
             "short_class_names": short_class_names,
@@ -964,6 +1033,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         "run_name": run_name,
         "dataset": dataset_name,
         "data_dir": str(args.data_dir),
+        "modality": resolved_modality,
+        "image_size": resolved_image_size,
         "num_classes": num_classes,
         "class_names": class_names,
         "short_class_names": short_class_names,
@@ -1094,6 +1165,20 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("data/raw/phishing_v2"),
         help="Path to dataset directory (splits.json manifest or parquet/csv/jsonl splits).",
+    )
+    parser.add_argument(
+        "--modality",
+        choices=["auto", "text", "vision", "multimodal"],
+        default="auto",
+        help="Input modality ('auto' infers from dataset manifest).",
+    )
+    parser.add_argument(
+        "--image-size",
+        type=int,
+        nargs=2,
+        default=[288, 512],
+        metavar=("H", "W"),
+        help="Fixed resize (H, W) for vision/multimodal inputs (must be divisible by 32).",
     )
     parser.add_argument("--mode", choices=["regular", "cua", "both"], default="both")
     parser.add_argument("--cua-layers", type=int, nargs="+", default=list(DEFAULT_CUA_LAYERS))

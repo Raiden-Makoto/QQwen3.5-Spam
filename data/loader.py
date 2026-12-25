@@ -14,6 +14,7 @@ import torch  # type: ignore
 import torch.nn.functional as F  # type: ignore
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler  # type: ignore
 
+from layers.vision import VisionImagePreprocessor, format_image_placeholder
 from .phishing_v2 import (
     MultiClassCollator,
     MultiClassTextDataset,
@@ -38,6 +39,19 @@ def _next_power_of_two(n: int, min_val: int, max_val: int) -> int:
     return min(target, max_val)
 
 
+def _format_vision_prompt_parts(
+    class_names: Sequence[str],
+    label_tokens: Sequence[str],
+) -> tuple[str, str]:
+    options = "\n".join(
+        f"{tok.strip()}: {name.replace('_', ' ').title()}"
+        for tok, name in zip(label_tokens, class_names)
+    )
+    prefix = f"Classify the following webpage into one of the categories below:\n{options}\n"
+    suffix = "\nCategory:"
+    return prefix, suffix
+
+
 class ManifestDataset(Dataset):
     """Dataset wrapping records loaded from a ``splits.json`` manifest (text + optional image)."""
 
@@ -46,9 +60,15 @@ class ManifestDataset(Dataset):
         records: Sequence[dict[str, Any]],
         prompt_template: str,
         max_chars: int = 4000,
+        modality: str = "text",
     ):
         self.records = list(records)
-        self.texts = [str(r["text"]) for r in self.records]
+        self.modality = modality
+        self.texts = (
+            ["" for _ in self.records]
+            if modality == "vision"
+            else [str(r["text"]) for r in self.records]
+        )
         self.labels = [int(r["label"]) for r in self.records]
         self.image_paths: list[str | None] = [r.get("image_path") for r in self.records]
         self.prompt_template = prompt_template
@@ -58,27 +78,140 @@ class ManifestDataset(Dataset):
         return len(self.records)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        text = self.texts[idx]
-        if self.max_chars > 0 and len(text) > self.max_chars:
-            text = text[: self.max_chars]
-        item: dict[str, Any] = {
-            "prompt": self.prompt_template.format(text=text),
-            "text": text,
-            "label": self.labels[idx],
-        }
+        if self.modality == "vision":
+            item: dict[str, Any] = {
+                "prompt": "",
+                "text": "",
+                "label": self.labels[idx],
+            }
+        else:
+            text = self.texts[idx]
+            if self.max_chars > 0 and len(text) > self.max_chars:
+                text = text[: self.max_chars]
+            item = {
+                "prompt": self.prompt_template.format(text=text),
+                "text": text,
+                "label": self.labels[idx],
+            }
         if self.image_paths[idx] is not None:
             item["image_path"] = self.image_paths[idx]
         return item
 
 
 class ManifestCollator(MultiClassCollator):
-    """MultiClassCollator that also forwards optional ``image_paths`` list for VLMs."""
+    """MultiClassCollator supporting text, vision-only, and multimodal image+text batches."""
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        label_token_ids: Sequence[int],
+        max_length: int = 256,
+        padding_side: str = "left",
+        pad_to_power_of_two: bool = True,
+        min_bucket_len: int = 32,
+        modality: str = "text",
+        image_size: tuple[int, int] | None = (288, 512),
+        prompt_prefix: str | None = None,
+        prompt_suffix: str = "\nCategory:",
+    ):
+        super().__init__(
+            tokenizer=tokenizer,
+            label_token_ids=label_token_ids,
+            max_length=max_length,
+            padding_side=padding_side,
+            pad_to_power_of_two=pad_to_power_of_two,
+            min_bucket_len=min_bucket_len,
+        )
+        if modality not in ("text", "vision", "multimodal"):
+            raise ValueError(
+                f"ManifestCollator modality must be 'text', 'vision', or 'multimodal', got {modality!r}."
+            )
+        self.modality = modality
+        self.image_size = tuple(image_size) if image_size is not None else None
+        self.prompt_prefix = prompt_prefix or ""
+        self.prompt_suffix = prompt_suffix
+        self.image_preprocessor: VisionImagePreprocessor | None = (
+            VisionImagePreprocessor(image_size=self.image_size)
+            if modality in ("vision", "multimodal")
+            else None
+        )
 
     def __call__(self, batch: Sequence[dict[str, Any]]) -> dict[str, Any]:
-        out = super().__call__(batch)
-        if any("image_path" in item for item in batch):
-            out["image_paths"] = [item.get("image_path") for item in batch]
-        return out
+        if self.modality == "text":
+            return super().__call__(batch)
+
+        assert self.image_preprocessor is not None
+        image_paths: list[str] = []
+        for item in batch:
+            p = item.get("image_path")
+            if p is None:
+                raise ValueError(
+                    f"Missing image_path for sample in modality={self.modality!r}."
+                )
+            image_paths.append(str(p))
+
+        img_out = self.image_preprocessor(image_paths)
+        pixel_values = img_out["pixel_values"]
+        image_grid_thw = img_out["image_grid_thw"]
+        num_tokens_list = self.image_preprocessor.num_merged_tokens(image_grid_thw)
+
+        suffix_ids = self.tokenizer.encode(self.prompt_suffix, add_special_tokens=False)
+        id_lists: list[list[int]] = []
+        for item, n_tok in zip(batch, num_tokens_list):
+            prefix_img_str = f"{self.prompt_prefix}{format_image_placeholder(n_tok)}"
+            prefix_img_ids = self.tokenizer.encode(prefix_img_str, add_special_tokens=False)
+            min_required = len(prefix_img_ids) + len(suffix_ids)
+            text_budget = self.max_length - min_required
+            if text_budget < 0:
+                raise ValueError(
+                    f"max_length={self.max_length} is too small for {n_tok} image tokens and prompt "
+                    f"(need at least {min_required})."
+                )
+            if self.modality == "multimodal" and text_budget > 0 and item["text"]:
+                mid_ids = self.tokenizer.encode(
+                    f"\nContent: {item['text']}", add_special_tokens=False
+                )[:text_budget]
+            else:
+                mid_ids = []
+            id_lists.append(prefix_img_ids + mid_ids + suffix_ids)
+
+        max_seq_len = max(len(ids) for ids in id_lists)
+        target_len = (
+            _next_power_of_two(max_seq_len, self.min_bucket_len, self.max_length)
+            if self.pad_to_power_of_two
+            else max_seq_len
+        )
+        pad_id = (
+            int(self.tokenizer.pad_token_id)
+            if self.tokenizer.pad_token_id is not None
+            else 0
+        )
+
+        B = len(batch)
+        input_ids = torch.full((B, target_len), pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((B, target_len), dtype=torch.long)
+        for b, ids in enumerate(id_lists):
+            L = len(ids)
+            t = torch.tensor(ids, dtype=torch.long)
+            if self.padding_side == "left":
+                input_ids[b, target_len - L :] = t
+                attention_mask[b, target_len - L :] = 1
+            else:
+                input_ids[b, :L] = t
+                attention_mask[b, :L] = 1
+
+        labels = torch.tensor([item["label"] for item in batch], dtype=torch.long)
+        tok_table = torch.tensor(self.label_token_ids, dtype=torch.long)
+        target_token_ids = tok_table[labels]
+
+        return {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+            "target_token_ids": target_token_ids,
+            "pixel_values": pixel_values,
+            "image_grid_thw": image_grid_thw,
+        }
 
 
 def _subsample_dicts(
@@ -170,6 +303,8 @@ def _build_manifest_dataloaders(
     min_bucket_len: int = 32,
     max_chars: int = 4000,
     num_workers: int = 0,
+    modality: str = "auto",
+    image_size: tuple[int, int] | None = (288, 512),
 ) -> dict[str, Any]:
     manifest = json.loads((data_dir / "splits.json").read_text(encoding="utf-8"))
     raw_splits: dict[str, list[dict[str, Any]]] = manifest["splits"]
@@ -195,6 +330,7 @@ def _build_manifest_dataloaders(
     label_tokens = _make_alpha_label_tokens(num_classes)
     label_token_ids = get_multiclass_label_token_ids(tokenizer, label_tokens=label_tokens)
     prompt_template = _format_manifest_prompt_template(class_names, label_tokens)
+    vision_prefix, vision_suffix = _format_vision_prompt_parts(class_names, label_tokens)
 
     has_images = False
 
@@ -227,9 +363,30 @@ def _build_manifest_dataloaders(
         _normalize(raw_splits[test_key]), max_test_samples, num_classes, balanced_subset, seed
     )
 
-    train_ds = ManifestDataset(train_recs, prompt_template=prompt_template, max_chars=max_chars)
-    val_ds = ManifestDataset(val_recs, prompt_template=prompt_template, max_chars=max_chars)
-    test_ds = ManifestDataset(test_recs, prompt_template=prompt_template, max_chars=max_chars)
+    resolved_modality = ("multimodal" if has_images else "text") if modality == "auto" else modality
+    if resolved_modality not in ("text", "vision", "multimodal"):
+        raise ValueError(
+            f"Unsupported modality {modality!r}. Expected 'auto', 'text', 'vision', or 'multimodal'."
+        )
+    if resolved_modality in ("vision", "multimodal") and not has_images:
+        raise ValueError(
+            f"Requested modality={resolved_modality!r} but manifest {data_dir / 'splits.json'} contains no image paths."
+        )
+    resolved_image_size = (
+        tuple(int(v) for v in image_size)
+        if (resolved_modality != "text" and image_size is not None)
+        else None
+    )
+
+    train_ds = ManifestDataset(
+        train_recs, prompt_template=prompt_template, max_chars=max_chars, modality=resolved_modality
+    )
+    val_ds = ManifestDataset(
+        val_recs, prompt_template=prompt_template, max_chars=max_chars, modality=resolved_modality
+    )
+    test_ds = ManifestDataset(
+        test_recs, prompt_template=prompt_template, max_chars=max_chars, modality=resolved_modality
+    )
 
     class_weights = compute_multiclass_weights(train_ds.labels, num_classes=num_classes)
     collator = ManifestCollator(
@@ -239,6 +396,10 @@ def _build_manifest_dataloaders(
         padding_side=padding_side,
         pad_to_power_of_two=pad_to_power_of_two,
         min_bucket_len=min_bucket_len,
+        modality=resolved_modality,
+        image_size=resolved_image_size,
+        prompt_prefix=vision_prefix,
+        prompt_suffix=vision_suffix,
     )
 
     generator = torch.Generator().manual_seed(seed)
@@ -274,7 +435,8 @@ def _build_manifest_dataloaders(
     return {
         "dataset": data_dir.resolve().name,
         "data_dir": str(data_dir),
-        "modality": "multimodal" if has_images else "text",
+        "modality": resolved_modality,
+        "image_size": list(resolved_image_size) if resolved_image_size is not None else None,
         "train": train_loader,
         "val": val_loader,
         "test": test_loader,
@@ -341,7 +503,16 @@ def _build_tabular_dataloaders(
     min_bucket_len: int = 32,
     max_chars: int = 4000,
     num_workers: int = 0,
+    modality: str = "auto",
 ) -> dict[str, Any]:
+    if modality in ("vision", "multimodal"):
+        raise ValueError(
+            f"Requested modality={modality!r} on tabular dataset {data_dir}, which contains no images."
+        )
+    if modality not in ("auto", "text"):
+        raise ValueError(
+            f"Unsupported modality {modality!r}. Expected 'auto', 'text', 'vision', or 'multimodal'."
+        )
     # Preserve 100% bit-exact behavior & prefix-cache compatibility for phishing_v2 Parquet layout
     if (data_dir / _PHISHING_V2_PARQUET).exists() and data_dir.resolve().name == "phishing_v2":
         bundle = build_phishing_v2_dataloaders(
@@ -478,11 +649,13 @@ def build_dataloaders_from_dir(
     min_bucket_len: int = 32,
     max_chars: int = 4000,
     num_workers: int = 0,
+    modality: str = "auto",
+    image_size: tuple[int, int] | None = (288, 512),
 ) -> dict[str, Any]:
     """Build train/val/test DataLoaders from any dataset directory.
 
     Supports:
-    - ``splits.json`` manifest directories (text or multimodal screenshot+URL datasets).
+    - ``splits.json`` manifest directories (text, vision, or multimodal screenshot+URL datasets).
     - Parquet/CSV/JSONL split directories (``train`` / ``val|validation`` / ``test``).
     """
     resolved = Path(data_dir)
@@ -507,6 +680,8 @@ def build_dataloaders_from_dir(
             min_bucket_len=min_bucket_len,
             max_chars=max_chars,
             num_workers=num_workers,
+            modality=modality,
+            image_size=image_size,
         )
 
     return _build_tabular_dataloaders(
@@ -527,4 +702,5 @@ def build_dataloaders_from_dir(
         min_bucket_len=min_bucket_len,
         max_chars=max_chars,
         num_workers=num_workers,
+        modality=modality,
     )

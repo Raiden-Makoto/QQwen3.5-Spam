@@ -191,7 +191,12 @@ def run_eval_pass(
         labels = batch["labels"]
         labels_dev = labels.to(device)
 
-        logits = model(input_ids, attention_mask=attention_mask)
+        logits = model(
+            input_ids,
+            attention_mask=attention_mask,
+            pixel_values=batch.get("pixel_values"),
+            image_grid_thw=batch.get("image_grid_thw"),
+        )
         class_logits = logits[:, label_token_ids].float()
         loss = F.cross_entropy(class_logits, labels_dev, weight=class_weights, reduction="sum")
         probs = F.softmax(class_logits, dim=-1)
@@ -379,6 +384,13 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     cos_sim = [payload["regimes"][r]["fidelity"]["logit_cosine_sim"] for r in regimes]
     meta = payload["meta"]
     num_classes = int(meta.get("num_classes", 2))
+    pos_class_name = (
+        str(meta["class_names"][1]).replace("_", " ").title()
+        if (num_classes == 2 and meta.get("class_names") and len(meta["class_names"]) > 1)
+        else "Spam"
+    )
+    modality_val = str(meta.get("modality", "text"))
+    modality_tag = f" [{modality_val}]" if modality_val != "text" else ""
     ds_name = (
         "Phishing Email & URL (4-Class)"
         if meta.get("dataset") == "phishing_v2"
@@ -440,13 +452,13 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     mae_label = (
         "Class Prob MAE (lower = closer)"
         if num_classes > 2
-        else "Spam Prob MAE (lower = closer)"
+        else f"{pos_class_name} Prob MAE (lower = closer)"
     )
     mae_bars = ax2.bar(x, prob_mae, width=0.58, color=bar_colors, alpha=0.88, edgecolor="white", linewidth=0.8, label=mae_label)
     ax2.set_xticks(x)
     ax2.set_xticklabels(labels, fontsize=8.5)
     ax2.set_ylabel(
-        "Class Probability MAE vs. Classical" if num_classes > 2 else "Spam Probability MAE vs. Classical",
+        "Class Probability MAE vs. Classical" if num_classes > 2 else f"{pos_class_name} Probability MAE vs. Classical",
         color="#1F2937",
     )
     mae_top = max(max(prob_mae) * 1.38, 0.05)
@@ -489,7 +501,7 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     ax2.set_title("B. Quantum Noise Drift vs. Exact Classical", fontweight="bold", pad=10)
 
     fig.suptitle(
-        f"Qwen3.5-2B + In-Block CUA {meta['cua_layers']} — {ds_name} Noisy Aer SamplerV2 "
+        f"Qwen3.5-2B + In-Block CUA {meta['cua_layers']} — {ds_name}{modality_tag} Noisy Aer SamplerV2 "
         f"(n={meta['samples']} {meta['sampling']}, {meta['shots']} shots, scale={meta['noise_scale']}×)",
         fontsize=11.8,
         fontweight="bold",
@@ -516,6 +528,20 @@ def parse_args() -> argparse.Namespace:
         help="Path to dataset directory (auto-resolved from checkpoint when omitted).",
     )
     parser.add_argument(
+        "--modality",
+        choices=["auto", "text", "vision", "multimodal"],
+        default=None,
+        help="Input modality (auto-resolved from checkpoint when omitted).",
+    )
+    parser.add_argument(
+        "--image-size",
+        type=int,
+        nargs=2,
+        default=None,
+        metavar=("H", "W"),
+        help="Fixed resize (H, W) for vision/multimodal inputs (auto-resolved from checkpoint when omitted).",
+    )
+    parser.add_argument(
         "--presets",
         nargs="+",
         default=["classical", "ideal", "heron", "heron_mitigated", "eagle", "nisq_heavy"],
@@ -527,7 +553,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sampling", choices=["balanced", "stratified"], default="balanced")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-length", type=int, default=None)
-    parser.add_argument("--max-ram-gb", type=float, default=13.5)
+    parser.add_argument("--max-ram-gb", type=float, default=12.0)
     parser.add_argument("--optimization-level", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default=None)
@@ -584,8 +610,24 @@ def main() -> None:
         if args.max_length is not None
         else int(ckpt.get("max_length", 256))
     )
+    resolved_modality = (
+        args.modality
+        if args.modality is not None
+        else str(ckpt.get("modality", "text"))
+    )
+    resolved_image_size = (
+        tuple(args.image_size)
+        if args.image_size is not None
+        else (
+            tuple(ckpt["image_size"])
+            if ckpt.get("image_size") is not None
+            else (288, 512)
+        )
+    )
+    use_vision = resolved_modality in ("vision", "multimodal")
     print(
-        f"Loading checkpoint {args.checkpoint} (data_dir={data_dir}, "
+        f"Loading checkpoint {args.checkpoint} (data_dir={data_dir}, modality={resolved_modality}, "
+        f"image_size={list(resolved_image_size) if use_vision else None}, "
         f"cua_layers={list(cua_layers)}, head_cua={head_cua}, block_size={cua_block_size}, "
         f"best_epoch={ckpt.get('best_epoch')}, max_length={max_length})",
         flush=True,
@@ -597,6 +639,7 @@ def main() -> None:
         cua_layers=cua_layers,
         cua_kwargs={"block_size": cua_block_size},
         quantum_cua=(CayleyUnitaryAdapter(block_size=cua_block_size) if head_cua else None),
+        with_vision=use_vision,
         local_files_only=True,
         device=args.device,
     )
@@ -628,6 +671,8 @@ def main() -> None:
         max_length=max_length,
         seed=args.seed,
         pad_to_power_of_two=True,
+        modality=resolved_modality,
+        image_size=resolved_image_size,
     )
     label_token_ids: list[int] = list(bundle["label_token_ids"])
     class_names: list[str] = list(bundle["class_names"])
@@ -725,6 +770,8 @@ def main() -> None:
             "checkpoint": str(args.checkpoint),
             "dataset": dataset_name,
             "data_dir": str(data_dir),
+            "modality": str(bundle.get("modality", resolved_modality)),
+            "image_size": bundle.get("image_size"),
             "num_classes": num_classes,
             "class_names": class_names,
             "class_counts": class_counts,
