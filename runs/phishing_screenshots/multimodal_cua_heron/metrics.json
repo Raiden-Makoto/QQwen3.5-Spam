@@ -1,0 +1,241 @@
+{
+  "mode": "cua",
+  "run_name": "multimodal_cua_heron",
+  "dataset": "phishing_screenshots",
+  "data_dir": "data/raw/phishing_screenshots",
+  "modality": "multimodal",
+  "image_size": [
+    288,
+    512
+  ],
+  "num_classes": 2,
+  "class_names": [
+    "legitimate",
+    "phishing"
+  ],
+  "short_class_names": [
+    "Legitimate",
+    "Phishing"
+  ],
+  "label_token_ids": [
+    357,
+    417
+  ],
+  "max_length": 256,
+  "cua_layers": [
+    11,
+    13,
+    15,
+    17,
+    19,
+    21,
+    23
+  ],
+  "head_cua": true,
+  "cua_block_size": 4,
+  "lr": 0.03,
+  "warmup_ratio": 0.05,
+  "train_noise_preset": "heron",
+  "train_noise_scale": 1.0,
+  "train_noise_shots": 2048,
+  "trainable_params": 24576,
+  "best_epoch": 3,
+  "zero_shot_val": {
+    "samples": 267.0,
+    "loss": 0.6889831885862886,
+    "accuracy": 0.8239700374531835,
+    "precision": 0.3333333333333333,
+    "recall": 0.044444444444444446,
+    "f1": 0.0784313725490196,
+    "f1_weighted": 0.7637712632683752,
+    "roc_auc": 0.8177677677677677,
+    "pr_auc": 0.4376956168189761,
+    "per_class_f1": {
+      "legitimate": 0.9026915113871635,
+      "phishing": 0.0784313725490196
+    },
+    "confusion_matrix": [
+      [
+        218,
+        4
+      ],
+      [
+        43,
+        2
+      ]
+    ],
+    "tn": 218.0,
+    "fp": 4.0,
+    "fn": 43.0,
+    "tp": 2.0
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.2488179229883756,
+      "val": {
+        "samples": 267.0,
+        "loss": 0.583699601419856,
+        "accuracy": 0.9138576779026217,
+        "precision": 0.9583333333333334,
+        "recall": 0.5111111111111111,
+        "f1": 0.6666666666666666,
+        "f1_weighted": 0.9026942128790625,
+        "roc_auc": 0.992992992992993,
+        "pr_auc": 0.9609153772384073,
+        "per_class_f1": {
+          "legitimate": 0.9505376344086022,
+          "phishing": 0.6666666666666666
+        },
+        "confusion_matrix": [
+          [
+            221,
+            1
+          ],
+          [
+            22,
+            23
+          ]
+        ],
+        "tn": 221.0,
+        "fp": 1.0,
+        "fn": 22.0,
+        "tp": 23.0
+      },
+      "lr": 0.02379967406426717,
+      "seconds": 392.1426867500413,
+      "is_best": true
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.07296850600680291,
+      "val": {
+        "samples": 267.0,
+        "loss": 0.25077385491646187,
+        "accuracy": 0.9625468164794008,
+        "precision": 0.972972972972973,
+        "recall": 0.8,
+        "f1": 0.8780487804878049,
+        "f1_weighted": 0.9610512760193726,
+        "roc_auc": 0.992092092092092,
+        "pr_auc": 0.961199960775237,
+        "per_class_f1": {
+          "legitimate": 0.9778761061946902,
+          "phishing": 0.8780487804878049
+        },
+        "confusion_matrix": [
+          [
+            221,
+            1
+          ],
+          [
+            9,
+            36
+          ]
+        ],
+        "tn": 221.0,
+        "fp": 1.0,
+        "fn": 9.0,
+        "tp": 36.0
+      },
+      "lr": 0.008180729913106815,
+      "seconds": 393.30980791617185,
+      "is_best": true
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.012318472931350487,
+      "val": {
+        "samples": 267.0,
+        "loss": 0.13363413149944406,
+        "accuracy": 0.9812734082397003,
+        "precision": 0.9347826086956522,
+        "recall": 0.9555555555555556,
+        "f1": 0.945054945054945,
+        "f1_weighted": 0.9813551654929389,
+        "roc_auc": 0.9918918918918919,
+        "pr_auc": 0.9600388897747689,
+        "per_class_f1": {
+          "legitimate": 0.9887133182844243,
+          "phishing": 0.945054945054945
+        },
+        "confusion_matrix": [
+          [
+            219,
+            3
+          ],
+          [
+            2,
+            43
+          ]
+        ],
+        "tn": 219.0,
+        "fp": 3.0,
+        "fn": 2.0,
+        "tp": 43.0
+      },
+      "lr": 0.0,
+      "seconds": 392.7635784999002,
+      "is_best": true
+    }
+  ],
+  "test": {
+    "samples": 267.0,
+    "loss": 0.19806566845611687,
+    "accuracy": 0.9700374531835206,
+    "precision": 0.9111111111111111,
+    "recall": 0.9111111111111111,
+    "f1": 0.9111111111111111,
+    "f1_weighted": 0.9700374531835206,
+    "roc_auc": 0.9887387387387386,
+    "pr_auc": 0.9610387701270158,
+    "per_class_f1": {
+      "legitimate": 0.9819819819819819,
+      "phishing": 0.9111111111111111
+    },
+    "confusion_matrix": [
+      [
+        218,
+        4
+      ],
+      [
+        4,
+        41
+      ]
+    ],
+    "tn": 218.0,
+    "fp": 4.0,
+    "fn": 4.0,
+    "tp": 41.0
+  },
+  "checkpoint": "runs/phishing_screenshots/multimodal_cua_heron/best_trainable.pt",
+  "test_noiseless": {
+    "samples": 267.0,
+    "loss": 0.22851195317529113,
+    "accuracy": 0.9700374531835206,
+    "precision": 0.9111111111111111,
+    "recall": 0.9111111111111111,
+    "f1": 0.9111111111111111,
+    "f1_weighted": 0.9700374531835206,
+    "roc_auc": 0.9871371371371371,
+    "pr_auc": 0.9564173829310092,
+    "per_class_f1": {
+      "legitimate": 0.9819819819819819,
+      "phishing": 0.9111111111111111
+    },
+    "confusion_matrix": [
+      [
+        218,
+        4
+      ],
+      [
+        4,
+        41
+      ]
+    ],
+    "tn": 218.0,
+    "fp": 4.0,
+    "fn": 4.0,
+    "tp": 41.0
+  }
+}

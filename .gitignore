@@ -13,7 +13,7 @@ runs/**
 !runs/**/*.png
 
 # Explicitly ignore heavy binary/cache artifacts anywhere
-runs/**/prefix_cache/
+runs/**/prefix_cache*/
 *.pt
 *.bin
 *.tmp
