@@ -69,7 +69,11 @@ class RoPE(nn.Module):
     @torch.no_grad() # no learnable parameters, no gradient needed
     def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.autocast(device_type=x.device.type, enabled=False):
-            inv_freq = self.inv_freq.to(device=x.device, dtype=torch.float32)
+            inv_freq = (
+                self.inv_freq
+                if (self.inv_freq.device == x.device and self.inv_freq.dtype == torch.float32)
+                else self.inv_freq.to(device=x.device, dtype=torch.float32)
+            )
             pos = position_ids.to(device=x.device, dtype=torch.float32)
             if pos.ndim == 2:
                 freqs = pos[..., None] * inv_freq

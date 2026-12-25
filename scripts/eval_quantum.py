@@ -34,7 +34,12 @@ from data import (
     MultiClassTextDataset,
     build_dataloaders_from_dir,
 )
-from layers.misc import HARDWARE_PRESETS, CayleyUnitaryAdapter, make_noisy_sampler
+from layers.misc import (
+    HARDWARE_PRESETS,
+    CayleyUnitaryAdapter,
+    make_noisy_sampler,
+    make_torch_noisy_sampler,
+)
 from model import QQwen3_5
 
 
@@ -178,10 +183,10 @@ def run_eval_pass(
     device = model.device
     num_classes = len(label_token_ids)
     all_labels: list[int] = []
-    all_preds: list[int] = []
-    all_probs: list[list[float]] = []
-    all_class_logits: list[list[float]] = []
-    total_loss = 0.0
+    pred_chunks: list[torch.Tensor] = []
+    prob_chunks: list[torch.Tensor] = []
+    logit_chunks: list[torch.Tensor] = []
+    total_loss_t = torch.zeros((), device=device, dtype=torch.float32)
     total_seen = 0
 
     t0 = time.perf_counter()
@@ -202,12 +207,12 @@ def run_eval_pass(
         probs = F.softmax(class_logits, dim=-1)
         preds = class_logits.argmax(dim=-1)
 
-        total_loss += loss.item()
+        total_loss_t.add_(loss.detach())
         total_seen += labels.shape[0]
         all_labels.extend(labels.tolist())
-        all_preds.extend(preds.cpu().tolist())
-        all_probs.extend(probs.cpu().tolist())
-        all_class_logits.extend(class_logits.cpu().tolist())
+        pred_chunks.append(preds.detach())
+        prob_chunks.append(probs.detach())
+        logit_chunks.append(class_logits.detach())
 
         rss_gb, mps_gb = _get_memory_gb(device)
         if max(rss_gb, mps_gb) > max_ram_gb:
@@ -216,6 +221,10 @@ def run_eval_pass(
             )
 
     _sync_device(device)
+    total_loss = float(total_loss_t.item())
+    all_preds = torch.cat(pred_chunks, dim=0).cpu().tolist() if pred_chunks else []
+    all_probs = torch.cat(prob_chunks, dim=0).cpu().tolist() if prob_chunks else []
+    all_class_logits = torch.cat(logit_chunks, dim=0).cpu().tolist() if logit_chunks else []
     seconds = time.perf_counter() - t0
     rss_gb, mps_gb = _get_memory_gb(device)
 
@@ -500,8 +509,13 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     )
     ax2.set_title("B. Quantum Noise Drift vs. Exact Classical", fontweight="bold", pad=10)
 
+    backend_label = (
+        "PyTorch DM"
+        if meta.get("quantum_backend", "aer") == "torch"
+        else "Aer SamplerV2"
+    )
     fig.suptitle(
-        f"Qwen3.5-2B + In-Block CUA {meta['cua_layers']} — {ds_name}{modality_tag} Noisy Aer SamplerV2 "
+        f"Qwen3.5-2B + In-Block CUA {meta['cua_layers']} — {ds_name}{modality_tag} Noisy {backend_label} "
         f"(n={meta['samples']} {meta['sampling']}, {meta['shots']} shots, scale={meta['noise_scale']}×)",
         fontsize=11.8,
         fontweight="bold",
@@ -545,6 +559,18 @@ def parse_args() -> argparse.Namespace:
         "--presets",
         nargs="+",
         default=["classical", "ideal", "heron", "heron_mitigated", "eagle", "nisq_heavy"],
+    )
+    parser.add_argument(
+        "--quantum-backend",
+        choices=["torch", "aer"],
+        default="torch",
+        help="Noisy quantum backend: vectorized PyTorch density-matrix ('torch') or live Qiskit Aer ('aer').",
+    )
+    parser.add_argument(
+        "--quantum-last-token-only",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply noisy quantum sampling only to the last token (default: True).",
     )
     parser.add_argument("--noise-scale", type=float, default=1.0)
     parser.add_argument("--shots", type=int, default=2048)
@@ -714,19 +740,30 @@ def main() -> None:
             circuit_stats = None
             noise_spec = None
         else:
-            q_cfg = make_noisy_sampler(
-                preset=preset_name,
-                shots=args.shots,
-                seed=args.seed,
-                noise_scale=args.noise_scale,
-                n_qubits=2,
-                optimization_level=args.optimization_level,
-                readout_mitigation=mitigated,
-                calib_shots=args.calib_shots,
-            )
+            if args.quantum_backend == "torch":
+                q_cfg = make_torch_noisy_sampler(
+                    preset=preset_name,
+                    shots=args.shots,
+                    seed=args.seed,
+                    noise_scale=args.noise_scale,
+                    n_qubits=2,
+                    readout_mitigation=mitigated,
+                    calib_shots=args.calib_shots,
+                )
+            else:
+                q_cfg = make_noisy_sampler(
+                    preset=preset_name,
+                    shots=args.shots,
+                    seed=args.seed,
+                    noise_scale=args.noise_scale,
+                    n_qubits=2,
+                    optimization_level=args.optimization_level,
+                    readout_mitigation=mitigated,
+                    calib_shots=args.calib_shots,
+                )
             model.set_quantum_mode(
                 True,
-                quantum_last_token_only=True,
+                quantum_last_token_only=args.quantum_last_token_only,
                 **q_cfg["cua_kwargs"],
             )
             raw = run_eval_pass(
@@ -781,6 +818,8 @@ def main() -> None:
             "sampling": args.sampling,
             "shots": args.shots,
             "calib_shots": args.calib_shots,
+            "quantum_backend": args.quantum_backend,
+            "quantum_last_token_only": bool(args.quantum_last_token_only),
             "noise_scale": args.noise_scale,
             "optimization_level": args.optimization_level,
             "seed": args.seed,

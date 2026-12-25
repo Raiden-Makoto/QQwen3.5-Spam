@@ -72,6 +72,7 @@ class VisionAttention(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        seg_lengths: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
         q, k, v = (
@@ -83,7 +84,11 @@ class VisionAttention(nn.Module):
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb_vision(q, k, cos, sin)
 
-        lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+        lengths = (
+            seg_lengths
+            if seg_lengths is not None
+            else tuple((cu_seqlens[1:] - cu_seqlens[:-1]).tolist())
+        )
         if lengths and len(set(lengths)) == 1:
             seg_len = lengths[0]
             num_segs = len(lengths)
@@ -153,11 +158,13 @@ class VisionBlock(nn.Module):
         hidden_states: torch.Tensor,
         cu_seqlens: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        seg_lengths: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
             cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
+            seg_lengths=seg_lengths,
         )
         hidden_states = hidden_states + self.mlp(self.norm2(hidden_states))
         return hidden_states
@@ -217,15 +224,23 @@ class VisionTower(nn.Module):
         target_device = self.device
         if pixel_values.device != target_device:
             pixel_values = pixel_values.to(target_device)
-        grid_thw = grid_thw.to(device=target_device, dtype=torch.long)
 
-        interp_indices, interp_weights = get_vision_interpolation_indices_and_weights(
-            grid_thw,
+        grid_thw_cpu = grid_thw.detach().to(device="cpu", dtype=torch.long)
+        interp_indices_cpu, interp_weights_cpu = get_vision_interpolation_indices_and_weights(
+            grid_thw_cpu,
             num_grid_per_side=self.num_grid_per_side,
             spatial_merge_size=self.spatial_merge_size,
         )
-        position_ids = get_vision_position_ids(grid_thw, spatial_merge_size=self.spatial_merge_size)
-        cu_seqlens = get_vision_cu_seqlens(grid_thw)
+        position_ids_cpu = get_vision_position_ids(
+            grid_thw_cpu, spatial_merge_size=self.spatial_merge_size
+        )
+        cu_seqlens_cpu = get_vision_cu_seqlens(grid_thw_cpu)
+        seg_lengths = tuple((cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).tolist())
+
+        interp_indices = interp_indices_cpu.to(device=target_device)
+        interp_weights = interp_weights_cpu.to(device=target_device)
+        position_ids = position_ids_cpu.to(device=target_device)
+        cu_seqlens = cu_seqlens_cpu.to(device=target_device)
 
         hidden_states = self.patch_embed(pixel_values)
         pos_embeds = (self.pos_embed(interp_indices) * interp_weights[:, :, None]).sum(dim=1)
@@ -237,6 +252,7 @@ class VisionTower(nn.Module):
                 hidden_states,
                 cu_seqlens=cu_seqlens,
                 position_embeddings=position_embeddings,
+                seg_lengths=seg_lengths,
             )
 
         merged_hidden_states = self.merger(hidden_states)

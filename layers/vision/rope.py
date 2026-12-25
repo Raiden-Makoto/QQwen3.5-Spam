@@ -124,7 +124,11 @@ class VisionRoPE(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute ``(cos, sin)`` of shape ``(total_patches, head_dim)`` from ``(total_patches, 2)`` coords."""
         with torch.autocast(device_type=x.device.type, enabled=False):
-            inv_freq = self.inv_freq.to(device=x.device, dtype=torch.float32)
+            inv_freq = (
+                self.inv_freq
+                if (self.inv_freq.device == x.device and self.inv_freq.dtype == torch.float32)
+                else self.inv_freq.to(device=x.device, dtype=torch.float32)
+            )
             freqs = position_ids.to(device=x.device, dtype=torch.float32)[..., None] * inv_freq
             cos = freqs.cos().flatten(1)
             sin = freqs.sin().flatten(1)

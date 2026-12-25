@@ -472,9 +472,9 @@ def evaluate(
     tok_ids = list(label_token_ids)
     num_classes = len(tok_ids)
     all_labels: list[int] = []
-    all_preds: list[int] = []
-    all_probs: list[list[float]] = []
-    total_loss = 0.0
+    pred_chunks: list[torch.Tensor] = []
+    prob_chunks: list[torch.Tensor] = []
+    total_loss_t = torch.zeros((), device=device, dtype=torch.float32)
     total_seen = 0
 
     for batch in loader:
@@ -527,13 +527,16 @@ def evaluate(
         probs = F.softmax(class_logits, dim=-1)
         preds = class_logits.argmax(dim=-1)
 
-        total_loss += loss.item()
+        total_loss_t.add_(loss.detach())
         total_seen += labels.shape[0]
         all_labels.extend(labels.tolist())
-        all_preds.extend(preds.cpu().tolist())
-        all_probs.extend(probs.cpu().tolist())
+        pred_chunks.append(preds.detach())
+        prob_chunks.append(probs.detach())
 
     _sync_device(device)
+    total_loss = float(total_loss_t.item())
+    all_preds = torch.cat(pred_chunks, dim=0).cpu().tolist() if pred_chunks else []
+    all_probs = torch.cat(prob_chunks, dim=0).cpu().tolist() if prob_chunks else []
     y_true = np.asarray(all_labels, dtype=np.int64)
     y_pred = np.asarray(all_preds, dtype=np.int64)
     y_prob = np.asarray(all_probs, dtype=np.float64)
@@ -869,7 +872,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     for epoch in range(1, args.epochs + 1):
         model.train()
         t_ep = time.perf_counter()
-        running_loss = 0.0
+        running_loss_t = torch.zeros((), device=model.device, dtype=torch.float32)
         seen = 0
         optimizer.zero_grad()
 
@@ -898,11 +901,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             class_logits = logits[:, label_token_ids].float()
             labels = batch["labels"].to(model.device)
             loss = F.cross_entropy(class_logits, labels, weight=class_weights)
-            loss_val = loss.item()
-            if not math.isfinite(loss_val):
-                raise RuntimeError(
-                    f"Non-finite loss encountered in {mode} epoch {epoch} step {step_idx + 1}: {loss_val}"
-                )
+            bs_cur = int(labels.shape[0])
+            running_loss_t.add_(loss.detach().float() * bs_cur)
             (loss / window_size).backward()
             del logits, class_logits, loss
 
@@ -915,8 +915,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
                 if args.empty_cache_every > 0 and opt_step % args.empty_cache_every == 0:
                     _empty_device_cache(model.device)
 
-            running_loss += loss_val * labels.shape[0]
-            seen += labels.shape[0]
+            seen += bs_cur
 
             step_num = step_idx + 1
             if is_window_end or step_num % 16 == 0:
@@ -927,6 +926,11 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
                     )
             if args.log_every > 0 and (step_num % args.log_every == 0 or step_num == num_batches):
                 _sync_device(model.device)
+                running_loss_val = float(running_loss_t.item())
+                if not math.isfinite(running_loss_val):
+                    raise RuntimeError(
+                        f"Non-finite loss encountered in {mode} epoch {epoch} step {step_num}: {running_loss_val}"
+                    )
                 rss_gb, mps_gb = get_memory_gb(model.device)
                 elapsed = time.perf_counter() - t_ep
                 sec_per_step = elapsed / step_num
@@ -934,15 +938,20 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
                 print(
                     f"  [ep {epoch}] step {step_num:3d}/{num_batches} "
                     f"shape={batch_shape} | "
-                    f"loss={running_loss / max(seen, 1):.4f} | "
+                    f"loss={running_loss_val / max(seen, 1):.4f} | "
                     f"{sec_per_step:.2f}s/step | eta={eta_min:.1f}m | "
                     f"rss={rss_gb:.2f}GB mps={mps_gb:.2f}GB",
                     flush=True,
                 )
 
         _sync_device(model.device)
+        train_loss_total = float(running_loss_t.item())
+        if not math.isfinite(train_loss_total):
+            raise RuntimeError(
+                f"Non-finite loss encountered in {mode} epoch {epoch}: {train_loss_total}"
+            )
         _empty_device_cache(model.device)
-        train_loss = running_loss / max(seen, 1)
+        train_loss = train_loss_total / max(seen, 1)
         val_metrics, _ = evaluate(
             model,
             val_loader,
@@ -1072,7 +1081,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         )
 
     if mode == "cua" and args.eval_quantum:
-        from layers.misc import make_noisy_sampler
+        from layers.misc import make_noisy_sampler, make_torch_noisy_sampler
 
         q_cap = None if args.quantum_eval_samples <= 0 else args.quantum_eval_samples
         # Build a stratified subset so all classes are represented
@@ -1099,7 +1108,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
             num_workers=0,
         )
         print(
-            f"Evaluating live SamplerV2 (preset={args.quantum_noise_preset}, "
+            f"Evaluating {args.quantum_backend} quantum backend (preset={args.quantum_noise_preset}, "
             f"scale={args.quantum_noise_scale}x, mitigated={args.quantum_readout_mitigation}, "
             f"shots={args.quantum_shots}, samples={len(q_sub)})...",
             flush=True,
@@ -1108,15 +1117,25 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         model.set_quantum_mode(False)
         _, ref_preds = evaluate(model, q_loader, label_token_ids, class_names, class_weights)
 
-        q_cfg = make_noisy_sampler(
-            preset=args.quantum_noise_preset,
-            shots=args.quantum_shots,
-            seed=args.seed,
-            noise_scale=args.quantum_noise_scale,
-            n_qubits=2,
-            optimization_level=1,
-            readout_mitigation=args.quantum_readout_mitigation,
-        )
+        if args.quantum_backend == "torch":
+            q_cfg = make_torch_noisy_sampler(
+                preset=args.quantum_noise_preset,
+                shots=args.quantum_shots,
+                seed=args.seed,
+                noise_scale=args.quantum_noise_scale,
+                n_qubits=2,
+                readout_mitigation=args.quantum_readout_mitigation,
+            )
+        else:
+            q_cfg = make_noisy_sampler(
+                preset=args.quantum_noise_preset,
+                shots=args.quantum_shots,
+                seed=args.seed,
+                noise_scale=args.quantum_noise_scale,
+                n_qubits=2,
+                optimization_level=1,
+                readout_mitigation=args.quantum_readout_mitigation,
+            )
         t_q = time.perf_counter()
         model.set_quantum_mode(
             True,
@@ -1132,12 +1151,13 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         )
         q_metrics["pred_agreement"] = agreement
         q_metrics["seconds"] = dt_q
+        q_metrics["quantum_backend"] = args.quantum_backend
         q_metrics["noise_preset"] = args.quantum_noise_preset
         q_metrics["noise_scale"] = args.quantum_noise_scale
         q_metrics["readout_mitigated"] = bool(args.quantum_readout_mitigation)
         result["test_quantum"] = q_metrics
         print(
-            f"Test [cua SamplerV2 ({args.quantum_noise_preset}), {dt_q:.1f}s]: "
+            f"Test [cua {args.quantum_backend} ({args.quantum_noise_preset}), {dt_q:.1f}s]: "
             f"acc={q_metrics['accuracy']:.4f}  f1={q_metrics['f1']:.4f}  "
             f"pr_auc={_fmt_metric(q_metrics['pr_auc'])}  "
             f"classical_agreement={agreement:.2%}",
@@ -1204,6 +1224,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-eval-samples", type=int, default=None)
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--eval-quantum", action="store_true")
+    parser.add_argument(
+        "--quantum-backend",
+        choices=["torch", "aer"],
+        default="torch",
+        help="Quantum backend for --eval-quantum ('torch' density-matrix or live 'aer').",
+    )
     parser.add_argument("--quantum-shots", type=int, default=2048)
     parser.add_argument("--quantum-eval-samples", type=int, default=32)
     parser.add_argument(

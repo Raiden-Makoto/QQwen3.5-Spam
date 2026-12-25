@@ -169,33 +169,38 @@ class QQwen3_5(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute 3D MRoPE position IDs ``(3, B, S)`` and ``rope_deltas`` ``(B, 1)`` for image+text inputs.
 
-        Matches HF ``Qwen3_5Model.get_rope_index`` for images: ``<|image_pad|>`` runs use
-        spatial (T, H, W) positions while ``<|vision_start|>``, ``<|vision_end|>``, and text
-        tokens advance monotonically as type 0.
+        Runs the tiny Python grouping loop on CPU and moves the result to ``input_ids.device``
+        once to avoid per-sample GPU->CPU synchronization stalls.
         """
         spatial_merge_size = (
             self.visual.spatial_merge_size
             if self.visual is not None
             else int(vision_config_default["spatial_merge_size"])
         )
-        device = input_ids.device
-        mm_token_type_ids = (input_ids == self.image_token_id).to(torch.int32)
+        out_device = input_ids.device
+        ids_cpu = input_ids.detach().to(device="cpu")
+        grid_cpu = image_grid_thw.detach().to(device="cpu", dtype=torch.long)
+        mask_cpu = (
+            attention_mask.detach().to(device="cpu", dtype=torch.bool)
+            if attention_mask is not None
+            else None
+        )
+        mm_token_type_ids = (ids_cpu == self.image_token_id).to(torch.int32)
         position_ids = torch.zeros(
             3,
-            input_ids.shape[0],
-            input_ids.shape[1],
+            ids_cpu.shape[0],
+            ids_cpu.shape[1],
             dtype=torch.long,
-            device=device,
         )
-        grid_iter = iter(image_grid_thw.to(device=device, dtype=torch.long))
+        grid_iter = iter(grid_cpu)
         mrope_position_deltas: list[int] = []
 
-        for batch_idx in range(input_ids.shape[0]):
-            cur_ids = input_ids[batch_idx]
+        for batch_idx in range(ids_cpu.shape[0]):
+            cur_ids = ids_cpu[batch_idx]
             cur_types = mm_token_type_ids[batch_idx]
             mask_bool: torch.Tensor | None = None
-            if attention_mask is not None:
-                mask_bool = attention_mask[batch_idx].to(device=device, dtype=torch.bool)
+            if mask_cpu is not None:
+                mask_bool = mask_cpu[batch_idx]
                 cur_ids = cur_ids[mask_bool]
                 cur_types = cur_types[mask_bool]
 
@@ -210,7 +215,7 @@ class QQwen3_5(nn.Module):
                 if modality_type == 0:
                     text_len = end_idx - start_idx
                     llm_pos_ids_list.append(
-                        torch.arange(text_len, device=device, dtype=torch.long).view(1, -1).expand(3, -1)
+                        torch.arange(text_len, dtype=torch.long).view(1, -1).expand(3, -1)
                         + current_pos
                     )
                     current_pos += text_len
@@ -219,15 +224,19 @@ class QQwen3_5(nn.Module):
                     llm_grid_t = int(grid_thw[0].item())
                     llm_grid_h = int(grid_thw[1].item()) // spatial_merge_size
                     llm_grid_w = int(grid_thw[2].item()) // spatial_merge_size
-                    pos_t = torch.arange(llm_grid_t, device=device, dtype=torch.long) + current_pos
-                    pos_h = torch.arange(llm_grid_h, device=device, dtype=torch.long) + current_pos
-                    pos_w = torch.arange(llm_grid_w, device=device, dtype=torch.long) + current_pos
+                    pos_t = torch.arange(llm_grid_t, dtype=torch.long) + current_pos
+                    pos_h = torch.arange(llm_grid_h, dtype=torch.long) + current_pos
+                    pos_w = torch.arange(llm_grid_w, dtype=torch.long) + current_pos
                     t_grid, h_grid, w_grid = torch.meshgrid(pos_t, pos_h, pos_w, indexing="ij")
                     vis_pos = torch.stack([t_grid, h_grid, w_grid], dim=0).reshape(3, -1)
                     llm_pos_ids_list.append(vis_pos)
                     current_pos = int(vis_pos.max().item()) + 1
 
-            llm_positions = torch.cat(llm_pos_ids_list, dim=1) if llm_pos_ids_list else torch.zeros((3, 0), dtype=torch.long, device=device)
+            llm_positions = (
+                torch.cat(llm_pos_ids_list, dim=1)
+                if llm_pos_ids_list
+                else torch.zeros((3, 0), dtype=torch.long)
+            )
             if mask_bool is not None:
                 position_ids[:, batch_idx, mask_bool] = llm_positions
             else:
@@ -236,8 +245,8 @@ class QQwen3_5(nn.Module):
             max_pos = int(llm_positions.max().item()) if llm_positions.numel() > 0 else -1
             mrope_position_deltas.append(max_pos + 1 - int(cur_ids.numel()))
 
-        rope_deltas = torch.tensor(mrope_position_deltas, dtype=torch.long, device=device).unsqueeze(1)
-        return position_ids, rope_deltas
+        rope_deltas = torch.tensor(mrope_position_deltas, dtype=torch.long).unsqueeze(1)
+        return position_ids.to(device=out_device), rope_deltas.to(device=out_device)
 
     def _prepare_inputs(
         self,
@@ -250,6 +259,27 @@ class QQwen3_5(nn.Module):
         rope_deltas: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         target_device = self.device
+        input_ids_src = input_ids
+        attention_mask_src = attention_mask
+
+        # Precompute multimodal mask count & MRoPE positions on CPU before moving to MPS
+        precomputed_img_count: int | None = None
+        if pixel_values is not None:
+            if image_grid_thw is None:
+                raise ValueError("image_grid_thw must be provided when pixel_values is not None.")
+            if self.visual is None:
+                raise RuntimeError("VisionTower is disabled; initialize QQwen3_5 with with_vision=True.")
+            if input_ids_src.device.type == "cpu":
+                precomputed_img_count = int((input_ids_src == self.image_token_id).sum().item())
+            if position_ids is None and input_ids_src.device.type == "cpu":
+                pos_cpu, deltas_cpu = self.compute_mrope_position_ids(
+                    input_ids_src,
+                    image_grid_thw,
+                    attention_mask=attention_mask_src,
+                )
+                position_ids = pos_cpu.to(target_device)
+                rope_deltas = deltas_cpu.to(target_device)
+
         if input_ids.device != target_device:
             input_ids = input_ids.to(target_device)
         if attention_mask is not None and attention_mask.device != target_device:
@@ -259,13 +289,13 @@ class QQwen3_5(nn.Module):
         B, S, _ = hidden_states.shape
 
         if pixel_values is not None:
-            if image_grid_thw is None:
-                raise ValueError("image_grid_thw must be provided when pixel_values is not None.")
-            if self.visual is None:
-                raise RuntimeError("VisionTower is disabled; initialize QQwen3_5 with with_vision=True.")
             image_embeds = self.encode_images(pixel_values, image_grid_thw)
             image_mask = input_ids == self.image_token_id
-            n_image_tokens = int(image_mask.sum().item())
+            n_image_tokens = (
+                precomputed_img_count
+                if precomputed_img_count is not None
+                else int(image_mask.sum().item())
+            )
             if n_image_tokens != image_embeds.shape[0]:
                 raise ValueError(
                     f"Image token mismatch: prompt has {n_image_tokens} <|image_pad|> tokens "

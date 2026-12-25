@@ -87,6 +87,8 @@ class VisionImagePreprocessor:
         self.factor = self.patch_size * self.merge_size
         self.image_mean = tuple(float(v) for v in image_mean)
         self.image_std = tuple(float(v) for v in image_std)
+        self._mean = torch.tensor(self.image_mean, dtype=torch.float32).view(1, 3, 1, 1)
+        self._std = torch.tensor(self.image_std, dtype=torch.float32).view(1, 3, 1, 1)
         self.min_pixels = int(min_pixels)
         self.max_pixels = int(max_pixels)
 
@@ -129,9 +131,7 @@ class VisionImagePreprocessor:
 
         arr = np.asarray(image, dtype=np.float32)
         tensor = torch.from_numpy(arr.copy()).permute(2, 0, 1).unsqueeze(0) / 255.0
-        mean = torch.tensor(self.image_mean, dtype=torch.float32).view(1, 3, 1, 1)
-        std = torch.tensor(self.image_std, dtype=torch.float32).view(1, 3, 1, 1)
-        tensor = (tensor - mean) / std
+        tensor = (tensor - self._mean) / self._std
 
         _, c, h, w = tensor.shape
         grid_h = h // self.patch_size

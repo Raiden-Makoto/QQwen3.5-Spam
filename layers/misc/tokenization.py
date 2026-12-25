@@ -11,12 +11,14 @@ class TokenEmbedding(nn.Module):
     def __init__(
         self,
         model_name: str="Qwen/Qwen3.5-2B-Base",
+        validate_ids: bool = False,
     ):
         super().__init__()
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, local_files_only=True)
         config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         self.vocab_size = config["text_config"]["vocab_size"]
         self.hidden_size = config["text_config"]["hidden_size"]
+        self.validate_ids = validate_ids
 
         self.embedding = nn.Embedding(
             self.vocab_size,
@@ -32,7 +34,7 @@ class TokenEmbedding(nn.Module):
             raise ValueError(
                 f"Expected 2D input_ids of shape (batch_size, seq_len), got {tuple(input_ids.shape)}."
             )
-        if input_ids.numel() > 0:
+        if (self.validate_ids or input_ids.device.type == "cpu") and input_ids.numel() > 0:
             min_id = int(input_ids.min().item())
             max_id = int(input_ids.max().item())
             if min_id < 0 or max_id >= self.vocab_size:

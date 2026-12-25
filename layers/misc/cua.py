@@ -37,6 +37,8 @@ class CayleyUnitaryAdapter(nn.Module):
         backend: Any = None,
         optimization_level: int = 0,
         quantum_last_token_only: bool = False,
+        quantum_backend: str = "torch",
+        torch_sampler: Any = None,
         basis_gates: list[str] | None = None,
         coupling_map: list[list[int]] | None = None,
         readout_mitigation_matrix: Any = None,
@@ -75,6 +77,10 @@ class CayleyUnitaryAdapter(nn.Module):
         self.backend = backend
         self.optimization_level = optimization_level
         self.quantum_last_token_only = quantum_last_token_only
+        self.quantum_backend = (
+            "aer" if (sampler is not None and torch_sampler is None) else quantum_backend
+        )
+        self.torch_sampler = torch_sampler
         self.basis_gates = basis_gates
         self.coupling_map = coupling_map
         self.readout_mitigation_matrix = readout_mitigation_matrix
@@ -92,6 +98,8 @@ class CayleyUnitaryAdapter(nn.Module):
         self.train_noise_preset: str | None = None
         self.train_noise_scale: float = 1.0
         self.train_noise_shots: int | None = None
+        self._cached_q: torch.Tensor | None = None
+        self._cached_q_key: tuple[int, torch.device] | None = None
         if train_noise_preset is not None:
             self.set_classical_noise(
                 preset=train_noise_preset,
@@ -136,13 +144,39 @@ class CayleyUnitaryAdapter(nn.Module):
     def cayley_blocks(self) -> torch.Tensor:
         """Compute (num_blocks, block_size, block_size) orthogonal blocks in SO(block_size)."""
         device = self.theta.device
+        if not self.training:
+            cache_key = (self.theta._version, device)
+            if self._cached_q is not None and self._cached_q_key == cache_key:
+                return self._cached_q
+        else:
+            self._cached_q = None
+            self._cached_q_key = None
+
         with torch.autocast(device_type=device.type, enabled=False):
-            theta = self.theta.to(dtype=torch.float32)
-            A = theta.new_zeros((self.num_blocks, self.block_size, self.block_size))
-            A[:, self.triu_row, self.triu_col] = theta
-            A = A - A.transpose(-1, -2)
-            I = self.eye.to(device=device, dtype=torch.float32)
+            theta = self.theta if self.theta.dtype == torch.float32 else self.theta.to(dtype=torch.float32)
+            if self.block_size == 4:
+                z = torch.zeros_like(theta[:, 0])
+                t0, t1, t2, t3, t4, t5 = theta.unbind(dim=-1)
+                r0 = torch.stack((z, t0, t1, t2), dim=-1)
+                r1 = torch.stack((-t0, z, t3, t4), dim=-1)
+                r2 = torch.stack((-t1, -t3, z, t5), dim=-1)
+                r3 = torch.stack((-t2, -t4, -t5, z), dim=-1)
+                A = torch.stack((r0, r1, r2, r3), dim=-2)
+            else:
+                A = theta.new_zeros((self.num_blocks, self.block_size, self.block_size))
+                A[:, self.triu_row, self.triu_col] = theta
+                A = A - A.transpose(-1, -2)
+            I = (
+                self.eye
+                if (self.eye.device == device and self.eye.dtype == torch.float32)
+                else self.eye.to(device=device, dtype=torch.float32)
+            )
             Q = torch.linalg.solve(I + A, I - A)
+
+        if not self.training:
+            self._cached_q = Q.detach()
+            self._cached_q_key = (self.theta._version, device)
+            return self._cached_q
         return Q
 
     def forward_classical(self, x: torch.Tensor) -> torch.Tensor:
@@ -155,7 +189,9 @@ class CayleyUnitaryAdapter(nn.Module):
         orig_dtype = x.dtype
         with torch.autocast(device_type=x.device.type, enabled=False):
             x_blocks = x.to(dtype=torch.float32).reshape(-1, self.num_blocks, self.block_size)
-            Q = self.cayley_blocks().to(device=x.device)
+            Q = self.cayley_blocks()
+            if Q.device != x.device:
+                Q = Q.to(device=x.device)
             if not self._noise_active:
                 rotated = torch.einsum("noi,bni->bno", Q, x_blocks)
                 out = rotated.abs() * torch.sign(x_blocks)
@@ -167,7 +203,11 @@ class CayleyUnitaryAdapter(nn.Module):
                 p_ideal = torch.einsum("noi,bni->bno", Q, x_hat).square()
                 lam = self._noise_depol_survival
                 p_depol = lam * p_ideal + (1.0 - lam) / float(self.block_size)
-                t_mat = self._noise_t_matrix.to(device=x.device, dtype=torch.float32)
+                t_mat = (
+                    self._noise_t_matrix
+                    if (self._noise_t_matrix.device == x.device and self._noise_t_matrix.dtype == torch.float32)
+                    else self._noise_t_matrix.to(device=x.device, dtype=torch.float32)
+                )
                 p_noisy = torch.einsum("ij,bnj->bni", t_mat, p_depol).clamp_min(1e-6)
                 if (
                     self.training
@@ -201,6 +241,7 @@ class CayleyUnitaryAdapter(nn.Module):
         coupling_map: list[list[int]] | None = None,
         readout_mitigation_matrix: Any = None,
         use_state_prep_barrier: bool | None = None,
+        quantum_backend: str | None = None,
     ) -> torch.Tensor:
         """Run all blocks through a raw Qiskit SamplerV2 primitive and reconstruct signs."""
         if x.shape[-1] != self.hidden_size:
@@ -352,7 +393,60 @@ class CayleyUnitaryAdapter(nn.Module):
 
         return torch.from_numpy(out_np).reshape(x.shape).to(device=x.device, dtype=x.dtype)
 
+    @torch.no_grad()
+    def forward_quantum_torch(
+        self,
+        x: torch.Tensor,
+        torch_sampler: Any = None,
+        shots: int | None = None,
+        quantum_last_token_only: bool | None = None,
+        quantum_backend: str | None = None,
+    ) -> torch.Tensor:
+        """Run all 2-qubit blocks through the vectorized pure-PyTorch density-matrix simulator."""
+        if x.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"Expected last dimension {self.hidden_size}, got {x.shape[-1]}."
+            )
+
+        resolved_last_only = (
+            self.quantum_last_token_only
+            if quantum_last_token_only is None
+            else quantum_last_token_only
+        )
+        if resolved_last_only and x.ndim == 3 and x.shape[1] > 1:
+            prefix = self.forward_classical(x[:, :-1, :])
+            last = self.forward_quantum_torch(
+                x[:, -1:, :],
+                torch_sampler=torch_sampler,
+                shots=shots,
+                quantum_last_token_only=False,
+            )
+            return torch.cat([prefix, last], dim=1)
+
+        resolved_sampler = self.torch_sampler if torch_sampler is None else torch_sampler
+        if resolved_sampler is None:
+            from .quantum_noise import TorchQuantumSampler
+
+            resolved_shots = self.shots if shots is None else shots
+            resolved_sampler = TorchQuantumSampler(preset="ideal", shots=resolved_shots)
+        else:
+            # Respect explicit shots override; otherwise use sampler's configured shots (including None = exact).
+            resolved_shots = shots
+
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x_blocks = x.to(dtype=torch.float32).reshape(-1, self.num_blocks, self.block_size)
+            Q = self.cayley_blocks().to(device=x.device)
+            out_blocks, stats = resolved_sampler.run_blocks(
+                x_blocks, Q, shots=resolved_shots
+            )
+        self.last_quantum_stats = stats
+        return out_blocks.reshape(orig_shape).to(dtype=orig_dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.use_quantum:
+            if self.quantum_backend == "torch":
+                return self.forward_quantum_torch(x)
             return self.forward_quantum(x)
         return self.forward_classical(x)
