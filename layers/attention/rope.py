@@ -1,4 +1,5 @@
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch # type: ignore
@@ -10,6 +11,7 @@ CONFIG_PATH = PROJECT_ROOT / "qwen35-config.json"
 config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 rope_theta = config["text_config"]["rope_parameters"]["rope_theta"]
 partial_rotary_factor = config["text_config"]["rope_parameters"]["partial_rotary_factor"]
+mrope_section = tuple(config["text_config"]["rope_parameters"].get("mrope_section", (11, 11, 10)))
 head_dim = config["text_config"]["head_dim"]
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -17,6 +19,16 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
+
+
+def _apply_interleaved_mrope(freq: torch.Tensor, mrope_section: Sequence[int]) -> torch.Tensor:
+    """Interleave T, H, W cosine/sine frequencies per Qwen3.5 MRoPE layout."""
+    freqs_thw = freq[0].clone()
+    for dim, offset in enumerate((1, 2), start=1):  # H, W
+        length = mrope_section[dim] * 3
+        idx = slice(offset, length, 3)
+        freqs_thw[..., idx] = freq[dim, ..., idx]
+    return torch.cat((freqs_thw, freqs_thw), dim=-1)
 
 def apply_rotary_pos_emb(
     q: torch.Tensor,
@@ -45,9 +57,11 @@ class RoPE(nn.Module):
         self,
         head_dim: int = head_dim,
         rope_theta: float = rope_theta,
-        partial_rotary_factor: float = partial_rotary_factor
+        partial_rotary_factor: float = partial_rotary_factor,
+        mrope_section: Sequence[int] = mrope_section,
     ):
         super().__init__()
+        self.mrope_section = tuple(mrope_section)
         rotary_dim = int(head_dim * partial_rotary_factor)
         inv_freq = 1.0 / (rope_theta ** (torch.arange(0, rotary_dim, 2).float() / rotary_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False) # not trained, no safetensors
@@ -56,9 +70,19 @@ class RoPE(nn.Module):
     def forward(self, x: torch.Tensor, position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.autocast(device_type=x.device.type, enabled=False):
             inv_freq = self.inv_freq.to(device=x.device, dtype=torch.float32)
-            freqs = position_ids.to(device=x.device, dtype=torch.float32)[..., None] * inv_freq
-            emb = torch.cat((freqs, freqs), dim=-1)
-            cos = emb.cos()
-            sin = emb.sin()
+            pos = position_ids.to(device=x.device, dtype=torch.float32)
+            if pos.ndim == 2:
+                freqs = pos[..., None] * inv_freq
+                emb = torch.cat((freqs, freqs), dim=-1)
+                cos = emb.cos()
+                sin = emb.sin()
+            elif pos.ndim == 3:
+                freqs = pos[..., None] * inv_freq
+                cos = _apply_interleaved_mrope(freqs.cos(), self.mrope_section)
+                sin = _apply_interleaved_mrope(freqs.sin(), self.mrope_section)
+            else:
+                raise ValueError(
+                    f"Expected position_ids to be 2D (B, S) or 3D (3, B, S), got {tuple(position_ids.shape)}."
+                )
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 

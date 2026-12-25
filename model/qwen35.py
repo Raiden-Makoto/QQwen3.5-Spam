@@ -1,3 +1,4 @@
+import itertools
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,6 +11,7 @@ import torch.nn as nn # type: ignore
 
 from layers.attention import RoPE
 from layers.misc import CayleyUnitaryAdapter, RMSNorm, TokenEmbedding
+from layers.vision import VisionTower
 from .cache import HybridCache
 from .decoder import DecoderStack
 
@@ -17,6 +19,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 CONFIG_PATH = PROJECT_ROOT / "qwen35-config.json"
 config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 text_config = config["text_config"]
+vision_config_default = config["vision_config"]
 
 # 7 late decoder layers (right after post_attention_layernorm, before SwiGLUMLP);
 # pair with quantum_cua head adapter (8 x 3,072 = 24,576 trainable params, 2Q blocks).
@@ -48,10 +51,11 @@ def _extract_last_token(
 
 
 class QQwen3_5(nn.Module):
-    """Text-only Qwen3.5 backbone with in-block Cayley Unitary Adapters (CUAs):
+    """Qwen3.5 backbone with optional VisionTower and in-block Cayley Unitary Adapters (CUAs):
 
-    embed_tokens -> [24 layers, with CUAs before SwiGLUMLP at cua_layers]
-                 -> final rms_norm -> last token -> quantum_cua (optional) -> lm_head
+    [VisionTower -> splice into <|image_pad|> slots]
+      -> [24 layers, with CUAs before SwiGLUMLP at cua_layers]
+      -> final rms_norm -> last token -> quantum_cua (optional) -> lm_head
     """
 
     def __init__(
@@ -61,10 +65,16 @@ class QQwen3_5(nn.Module):
         cua_layers: Sequence[int] | None = DEFAULT_CUA_LAYERS,
         cua_kwargs: dict | None = None,
         quantum_cua: nn.Module | None = None,
+        with_vision: bool = False,
+        vision_config: dict | None = None,
     ):
         super().__init__()
         self.config = config
         self.tie_word_embeddings = config.get("tie_word_embeddings", True)
+        root_cfg = globals()["config"]
+        self.image_token_id = int(root_cfg.get("image_token_id", 248056))
+        self.vision_start_token_id = int(root_cfg.get("vision_start_token_id", 248053))
+        self.vision_end_token_id = int(root_cfg.get("vision_end_token_id", 248054))
 
         self.embed_tokens = TokenEmbedding(model_name=model_name)
         rope_params = config["rope_parameters"]
@@ -72,6 +82,7 @@ class QQwen3_5(nn.Module):
             head_dim=config["head_dim"],
             rope_theta=rope_params["rope_theta"],
             partial_rotary_factor=rope_params["partial_rotary_factor"],
+            mrope_section=rope_params.get("mrope_section", (11, 11, 10)),
         )
         self.decoder = DecoderStack(
             config=config,
@@ -81,6 +92,9 @@ class QQwen3_5(nn.Module):
         self.norm = RMSNorm(config["hidden_size"], eps=config["rms_norm_eps"])
         self.quantum_cua: nn.Module = quantum_cua if quantum_cua is not None else nn.Identity()
         self.lm_head = nn.Linear(config["hidden_size"], config["vocab_size"], bias=False)
+        self.visual: VisionTower | None = (
+            VisionTower(vision_config or vision_config_default) if with_vision else None
+        )
 
         if self.tie_word_embeddings:
             self.lm_head.weight = self.embed_tokens.embedding.weight
@@ -137,14 +151,104 @@ class QQwen3_5(nn.Module):
                 preset=preset, noise_scale=noise_scale, shots=shots
             )
 
-    @torch.no_grad()
-    def forward_prefix(
+    def encode_images(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode flattened image patches into merged embeddings matching text hidden size."""
+        if self.visual is None:
+            raise RuntimeError("VisionTower is disabled; initialize QQwen3_5 with with_vision=True.")
+        return self.visual(pixel_values, grid_thw=image_grid_thw)
+
+    def compute_mrope_position_ids(
+        self,
+        input_ids: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute 3D MRoPE position IDs ``(3, B, S)`` and ``rope_deltas`` ``(B, 1)`` for image+text inputs.
+
+        Matches HF ``Qwen3_5Model.get_rope_index`` for images: ``<|image_pad|>`` runs use
+        spatial (T, H, W) positions while ``<|vision_start|>``, ``<|vision_end|>``, and text
+        tokens advance monotonically as type 0.
+        """
+        spatial_merge_size = (
+            self.visual.spatial_merge_size
+            if self.visual is not None
+            else int(vision_config_default["spatial_merge_size"])
+        )
+        device = input_ids.device
+        mm_token_type_ids = (input_ids == self.image_token_id).to(torch.int32)
+        position_ids = torch.zeros(
+            3,
+            input_ids.shape[0],
+            input_ids.shape[1],
+            dtype=torch.long,
+            device=device,
+        )
+        grid_iter = iter(image_grid_thw.to(device=device, dtype=torch.long))
+        mrope_position_deltas: list[int] = []
+
+        for batch_idx in range(input_ids.shape[0]):
+            cur_ids = input_ids[batch_idx]
+            cur_types = mm_token_type_ids[batch_idx]
+            mask_bool: torch.Tensor | None = None
+            if attention_mask is not None:
+                mask_bool = attention_mask[batch_idx].to(device=device, dtype=torch.bool)
+                cur_ids = cur_ids[mask_bool]
+                cur_types = cur_types[mask_bool]
+
+            groups: list[tuple[int, int, int]] = []
+            for key, group in itertools.groupby(enumerate(cur_types.tolist()), lambda x: x[1]):
+                items = list(group)
+                groups.append((key, items[0][0], items[-1][0] + 1))
+
+            current_pos = 0
+            llm_pos_ids_list: list[torch.Tensor] = []
+            for modality_type, start_idx, end_idx in groups:
+                if modality_type == 0:
+                    text_len = end_idx - start_idx
+                    llm_pos_ids_list.append(
+                        torch.arange(text_len, device=device, dtype=torch.long).view(1, -1).expand(3, -1)
+                        + current_pos
+                    )
+                    current_pos += text_len
+                else:
+                    grid_thw = next(grid_iter)
+                    llm_grid_t = int(grid_thw[0].item())
+                    llm_grid_h = int(grid_thw[1].item()) // spatial_merge_size
+                    llm_grid_w = int(grid_thw[2].item()) // spatial_merge_size
+                    pos_t = torch.arange(llm_grid_t, device=device, dtype=torch.long) + current_pos
+                    pos_h = torch.arange(llm_grid_h, device=device, dtype=torch.long) + current_pos
+                    pos_w = torch.arange(llm_grid_w, device=device, dtype=torch.long) + current_pos
+                    t_grid, h_grid, w_grid = torch.meshgrid(pos_t, pos_h, pos_w, indexing="ij")
+                    vis_pos = torch.stack([t_grid, h_grid, w_grid], dim=0).reshape(3, -1)
+                    llm_pos_ids_list.append(vis_pos)
+                    current_pos = int(vis_pos.max().item()) + 1
+
+            llm_positions = torch.cat(llm_pos_ids_list, dim=1) if llm_pos_ids_list else torch.zeros((3, 0), dtype=torch.long, device=device)
+            if mask_bool is not None:
+                position_ids[:, batch_idx, mask_bool] = llm_positions
+            else:
+                position_ids[:, batch_idx] = llm_positions
+
+            max_pos = int(llm_positions.max().item()) if llm_positions.numel() > 0 else -1
+            mrope_position_deltas.append(max_pos + 1 - int(cur_ids.numel()))
+
+        rope_deltas = torch.tensor(mrope_position_deltas, dtype=torch.long, device=device).unsqueeze(1)
+        return position_ids, rope_deltas
+
+    def _prepare_inputs(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        end_layer: int = 11,
-    ) -> torch.Tensor:
-        """Run embed_tokens and frozen prefix decoder layers [0, end_layer)."""
+        position_ids: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        past_len: int = 0,
+        rope_deltas: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         target_device = self.device
         if input_ids.device != target_device:
             input_ids = input_ids.to(target_device)
@@ -153,16 +257,88 @@ class QQwen3_5(nn.Module):
 
         hidden_states = self.embed_tokens(input_ids)
         B, S, _ = hidden_states.shape
-        if attention_mask is None:
-            position_ids = torch.arange(S, device=target_device).unsqueeze(0).expand(B, -1)
-        else:
-            full_pos = (
-                attention_mask.to(device=target_device, dtype=torch.long).cumsum(dim=-1) - 1
-            ).clamp_min(0)
-            position_ids = full_pos[:, -S:]
 
+        if pixel_values is not None:
+            if image_grid_thw is None:
+                raise ValueError("image_grid_thw must be provided when pixel_values is not None.")
+            if self.visual is None:
+                raise RuntimeError("VisionTower is disabled; initialize QQwen3_5 with with_vision=True.")
+            image_embeds = self.encode_images(pixel_values, image_grid_thw)
+            image_mask = input_ids == self.image_token_id
+            n_image_tokens = int(image_mask.sum().item())
+            if n_image_tokens != image_embeds.shape[0]:
+                raise ValueError(
+                    f"Image token mismatch: prompt has {n_image_tokens} <|image_pad|> tokens "
+                    f"but VisionTower produced {image_embeds.shape[0]} features."
+                )
+            hidden_states = hidden_states.masked_scatter(
+                image_mask.unsqueeze(-1),
+                image_embeds.to(device=hidden_states.device, dtype=hidden_states.dtype),
+            )
+            if position_ids is None:
+                position_ids, rope_deltas = self.compute_mrope_position_ids(
+                    input_ids,
+                    image_grid_thw,
+                    attention_mask=attention_mask,
+                )
+            elif position_ids.device != target_device:
+                position_ids = position_ids.to(target_device)
+        elif rope_deltas is not None:
+            if position_ids is None:
+                if attention_mask is None:
+                    pos_1d = (
+                        torch.arange(past_len, past_len + S, device=target_device, dtype=torch.long)
+                        .view(1, 1, -1)
+                        .expand(3, B, -1)
+                    )
+                else:
+                    full_pos = (
+                        attention_mask.to(device=target_device, dtype=torch.long).cumsum(dim=-1) - 1
+                    ).clamp_min(0)
+                    pos_1d = full_pos[:, -S:].view(1, B, -1).expand(3, -1, -1)
+                position_ids = pos_1d + rope_deltas.to(device=target_device).view(1, B, 1)
+            elif position_ids.device != target_device:
+                position_ids = position_ids.to(target_device)
+        else:
+            if position_ids is None:
+                if attention_mask is None:
+                    position_ids = (
+                        torch.arange(past_len, past_len + S, device=target_device)
+                        .unsqueeze(0)
+                        .expand(B, -1)
+                    )
+                else:
+                    full_pos = (
+                        attention_mask.to(device=target_device, dtype=torch.long).cumsum(dim=-1) - 1
+                    ).clamp_min(0)
+                    position_ids = full_pos[:, -S:]
+            elif position_ids.device != target_device:
+                position_ids = position_ids.to(target_device)
+
+        return hidden_states, position_ids, attention_mask, rope_deltas
+
+    @torch.no_grad()
+    def forward_prefix(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        end_layer: int = 11,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        return_position_ids: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Run embed_tokens (+ optional VisionTower) and frozen prefix decoder layers [0, end_layer)."""
+        hidden_states, position_ids, attention_mask, _ = self._prepare_inputs(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=None,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            past_len=0,
+            rope_deltas=None,
+        )
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        return self.decoder(
+        out = self.decoder(
             hidden_states,
             position_embeddings,
             attention_mask=attention_mask,
@@ -170,6 +346,9 @@ class QQwen3_5(nn.Module):
             start_layer=0,
             end_layer=end_layer,
         )
+        if return_position_ids:
+            return out, position_ids
+        return out
 
     def forward_from_layer(
         self,
@@ -216,28 +395,20 @@ class QQwen3_5(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         cache: HybridCache | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
+        rope_deltas: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        target_device = self.device
-        if input_ids.device != target_device:
-            input_ids = input_ids.to(target_device)
-        if attention_mask is not None and attention_mask.device != target_device:
-            attention_mask = attention_mask.to(target_device)
-
-        hidden_states = self.embed_tokens(input_ids)
-        B, S, _ = hidden_states.shape
         past_len = cache.get_seq_length() if cache is not None else 0
-
-        if position_ids is None:
-            if attention_mask is None:
-                position_ids = torch.arange(past_len, past_len + S, device=target_device).unsqueeze(0).expand(B, -1)
-            else:
-                full_pos = (
-                    attention_mask.to(device=target_device, dtype=torch.long).cumsum(dim=-1) - 1
-                ).clamp_min(0)
-                position_ids = full_pos[:, -S:]
-        elif position_ids.device != target_device:
-            position_ids = position_ids.to(target_device)
-
+        hidden_states, position_ids, attention_mask, _ = self._prepare_inputs(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            pixel_values=pixel_values,
+            image_grid_thw=image_grid_thw,
+            past_len=past_len,
+            rope_deltas=rope_deltas,
+        )
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         hidden_states = self.decoder(
             hidden_states,
@@ -259,6 +430,8 @@ class QQwen3_5(nn.Module):
         max_new_tokens: int = 32,
         eos_token_id: int | None = None,
         use_cache: bool = True,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Greedy autoregressive generation using HybridCache (KV + conv/recurrent states)."""
         target_device = self.device
@@ -270,12 +443,31 @@ class QQwen3_5(nn.Module):
         if eos_token_id is None:
             eos_token_id = self.tokenizer.eos_token_id
 
+        rope_deltas: torch.Tensor | None = None
+        if pixel_values is not None:
+            if image_grid_thw is None:
+                raise ValueError("image_grid_thw must be provided when pixel_values is not None.")
+            _, rope_deltas = self.compute_mrope_position_ids(
+                generated,
+                image_grid_thw,
+                attention_mask=attention_mask,
+            )
+
         finished = torch.zeros(B, dtype=torch.bool, device=target_device)
         cache = HybridCache(len(self.decoder.layers)) if use_cache else None
 
         for step in range(max_new_tokens):
             model_input = generated if (cache is None or step == 0) else generated[:, -1:]
-            logits = self(model_input, attention_mask=attention_mask, cache=cache)
+            step_pixels = pixel_values if (cache is None or step == 0) else None
+            step_grid = image_grid_thw if (cache is None or step == 0) else None
+            logits = self(
+                model_input,
+                attention_mask=attention_mask,
+                cache=cache,
+                pixel_values=step_pixels,
+                image_grid_thw=step_grid,
+                rope_deltas=rope_deltas if step_pixels is None else None,
+            )
             next_token = logits.argmax(dim=-1, keepdim=True)
             if eos_token_id is not None:
                 eos_fill = torch.full_like(next_token, eos_token_id)
@@ -314,6 +506,7 @@ class QQwen3_5(nn.Module):
         embed_key = "model.language_model.embed_tokens.weight"
         layers_prefix = "model.language_model.layers."
         norm_key = "model.language_model.norm.weight"
+        visual_prefix = "model.visual."
 
         for st_path in safetensor_files:
             with safe_open(str(st_path), framework="pt") as f:
@@ -326,6 +519,8 @@ class QQwen3_5(nn.Module):
                         mapped["norm.weight"] = f.get_tensor(key)
                     elif key == "lm_head.weight" and not self.tie_word_embeddings:
                         mapped["lm_head.weight"] = f.get_tensor(key)
+                    elif self.visual is not None and key.startswith(visual_prefix):
+                        mapped["visual." + key[len(visual_prefix):]] = f.get_tensor(key)
 
         missing, unexpected = self.load_state_dict(mapped, strict=False, assign=True)
 
@@ -355,6 +550,8 @@ class QQwen3_5(nn.Module):
         cua_layers: Sequence[int] | None = DEFAULT_CUA_LAYERS,
         cua_kwargs: dict | None = None,
         quantum_cua: nn.Module | None = None,
+        with_vision: bool = False,
+        vision_config: dict | None = None,
         local_files_only: bool = True,
         device: str | torch.device | None = None,
     ) -> "QQwen3_5":
@@ -365,6 +562,8 @@ class QQwen3_5(nn.Module):
             cua_layers=cua_layers,
             cua_kwargs=cua_kwargs,
             quantum_cua=quantum_cua,
+            with_vision=with_vision,
+            vision_config=vision_config,
         )
         model.load_pretrained_weights(
             model_name,

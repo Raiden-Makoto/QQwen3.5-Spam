@@ -1,3 +1,3 @@
-from . import activation, attention, misc
+from . import activation, attention, misc, vision
 
-__all__ = ["activation", "attention", "misc"]
+__all__ = ["activation", "attention", "misc", "vision"]
