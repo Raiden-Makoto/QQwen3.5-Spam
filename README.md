@@ -35,8 +35,9 @@ $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \
 ```text
 .
 ├── data/
-│   ├── phishing_v2.py          # v2 4-class PhishingEmailDetectionv2.0 (deduped, zero leakage)
-│   └── sms_spam.py             # v1 binary UCI SMS Spam
+│   ├── loader.py               # Unified --data-dir loader (splits.json / parquet / csv / jsonl)
+│   ├── phishing_screenshots.py # Curated, stratified screenshot+URL dataset
+│   └── phishing_v2.py          # 4-class PhishingEmailDetectionv2.0 (deduped, zero leakage)
 ├── layers/
 │   ├── activation/swiglu.py    # SwiGLUMLP
 │   ├── attention/
@@ -53,8 +54,7 @@ $$Q_n = (I + A_n)^{-1}(I - A_n), \quad A_n^\top = -A_n, \qquad y_n = |Q_n x_n| \
 │   ├── decoder.py              # DecoderLayer & sliceable DecoderStack
 │   └── qwen35.py               # QQwen3_5 & safetensors loader
 ├── runs/
-│   ├── phishing_v2/            # v2 results (JSON + PNG tracked; .pt & cache ignored)
-│   └── sms_spam/               # v1 results (JSON + PNG tracked; .pt ignored)
+│   └── phishing_v2/            # Results (JSON + PNG tracked; .pt & cache ignored)
 ├── scripts/
 │   ├── eval_quantum.py         # Noisy Aer SamplerV2 benchmark
 │   ├── inspect_config.py       # qwen35-config.json inspector
@@ -72,7 +72,7 @@ python3 scripts/inspect_config.py
 
 # Train locked Candidate C Heron NAT (5k balanced train / 1k val / 1k test, 3 ep, 12 GB cap)
 caffeinate -i .venv/bin/python scripts/train.py \
-  --dataset phishing_v2 --mode cua --run-name cua_heron_tuned \
+  --data-dir data/raw/phishing_v2 --mode cua --run-name cua_heron_tuned \
   --train-noise-preset heron --train-noise-shots 2048 --epochs 3 \
   --max-train-samples 5000 --max-eval-samples 1000 --balanced-subset \
   --no-grad-checkpointing --cache-prefix --empty-cache-every 50 --output-dir runs/phishing_v2

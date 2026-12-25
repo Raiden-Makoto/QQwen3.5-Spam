@@ -30,10 +30,9 @@ import torch.nn.functional as F  # type: ignore
 from torch.utils.data import DataLoader, Subset  # type: ignore
 
 from data import (
+    ManifestDataset,
     MultiClassTextDataset,
-    SMSSpamDataset,
-    build_phishing_v2_dataloaders,
-    build_sms_spam_dataloaders,
+    build_dataloaders_from_dir,
 )
 from layers.misc import HARDWARE_PRESETS, CayleyUnitaryAdapter, make_noisy_sampler
 from model import QQwen3_5
@@ -99,7 +98,7 @@ def _configure_mps_memory_limit(max_ram_gb: float) -> None:
 
 
 def select_eval_subset(
-    dataset: SMSSpamDataset | MultiClassTextDataset,
+    dataset: MultiClassTextDataset | ManifestDataset,
     n_samples: int,
     num_classes: int,
     sampling: str,
@@ -383,7 +382,7 @@ def generate_robustness_plot(payload: dict[str, Any], output_plot: Path) -> None
     ds_name = (
         "Phishing Email & URL (4-Class)"
         if meta.get("dataset") == "phishing_v2"
-        else "UCI SMS Spam"
+        else str(meta.get("dataset", "phishing_v2")).replace("_", " ").title()
     )
 
     fig, (ax1, ax2) = plt.subplots(
@@ -510,7 +509,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint", type=Path, default=Path("runs/phishing_v2/cua/best_trainable.pt")
     )
-    parser.add_argument("--dataset", choices=["sms_spam", "phishing_v2"], default=None)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Path to dataset directory (auto-resolved from checkpoint when omitted).",
+    )
     parser.add_argument(
         "--presets",
         nargs="+",
@@ -568,14 +572,20 @@ def main() -> None:
     cua_layers = tuple(ckpt["cua_layers"])
     head_cua = bool(ckpt.get("head_cua", False))
     cua_block_size = int(ckpt.get("cua_block_size", 4))
-    dataset_name = args.dataset or ckpt.get("dataset", "sms_spam")
+    if args.data_dir is not None:
+        data_dir = args.data_dir
+    elif ckpt.get("data_dir"):
+        data_dir = Path(ckpt["data_dir"])
+    else:
+        data_dir = Path("data/raw") / ckpt.get("dataset", "phishing_v2")
+    dataset_name = data_dir.resolve().name
     max_length = (
         args.max_length
         if args.max_length is not None
-        else int(ckpt.get("max_length", 256 if dataset_name == "phishing_v2" else 128))
+        else int(ckpt.get("max_length", 256))
     )
     print(
-        f"Loading checkpoint {args.checkpoint} (dataset={dataset_name}, "
+        f"Loading checkpoint {args.checkpoint} (data_dir={data_dir}, "
         f"cua_layers={list(cua_layers)}, head_cua={head_cua}, block_size={cua_block_size}, "
         f"best_epoch={ckpt.get('best_epoch')}, max_length={max_length})",
         flush=True,
@@ -610,24 +620,15 @@ def main() -> None:
         flush=True,
     )
 
-    if dataset_name == "phishing_v2":
-        bundle = build_phishing_v2_dataloaders(
-            model.tokenizer,
-            batch_size=args.batch_size,
-            eval_batch_size=args.batch_size,
-            max_length=max_length,
-            seed=args.seed,
-            pad_to_power_of_two=True,
-        )
-    else:
-        bundle = build_sms_spam_dataloaders(
-            model.tokenizer,
-            batch_size=args.batch_size,
-            eval_batch_size=args.batch_size,
-            max_length=max_length,
-            seed=args.seed,
-            pad_to_power_of_two=True,
-        )
+    bundle = build_dataloaders_from_dir(
+        data_dir,
+        model.tokenizer,
+        batch_size=args.batch_size,
+        eval_batch_size=args.batch_size,
+        max_length=max_length,
+        seed=args.seed,
+        pad_to_power_of_two=True,
+    )
     label_token_ids: list[int] = list(bundle["label_token_ids"])
     class_names: list[str] = list(bundle["class_names"])
     num_classes = int(bundle["num_classes"])
@@ -723,6 +724,7 @@ def main() -> None:
         "meta": {
             "checkpoint": str(args.checkpoint),
             "dataset": dataset_name,
+            "data_dir": str(data_dir),
             "num_classes": num_classes,
             "class_names": class_names,
             "class_counts": class_counts,

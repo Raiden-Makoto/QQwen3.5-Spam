@@ -125,12 +125,12 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
     ax_loss, ax_f1, ax_auc, ax_acc = axes.ravel()
 
     first_data = next(iter(runs.values()))
-    dataset = first_data.get("dataset", "sms_spam")
+    dataset = first_data.get("dataset", "phishing_v2")
     num_classes = int(first_data.get("num_classes", 2))
     ds_title = (
         "Phishing Email & URL Detection (4-Class)"
         if dataset == "phishing_v2"
-        else "UCI SMS Spam"
+        else dataset.replace("_", " ").title()
     )
 
     max_epoch = 1
@@ -242,13 +242,13 @@ def plot_training_curves(runs: dict[str, dict[str, Any]], out_path: Path) -> Non
 def plot_test_summary(runs: dict[str, dict[str, Any]], out_path: Path) -> None:
     n_cms = len(runs)
     first_data = next(iter(runs.values()))
-    dataset = first_data.get("dataset", "sms_spam")
+    dataset = first_data.get("dataset", "phishing_v2")
     num_classes = int(first_data.get("num_classes", 2))
     short_names = list(first_data.get("short_class_names", ["Ham", "Spam"]))
     ds_title = (
         "Phishing Email & URL Detection (4-Class)"
         if dataset == "phishing_v2"
-        else "UCI SMS Spam"
+        else dataset.replace("_", " ").title()
     )
 
     width_ratios = [2.25] + [1.45 if num_classes > 2 else 1.15] * n_cms

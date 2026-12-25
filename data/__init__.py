@@ -1,3 +1,4 @@
+from .loader import ManifestCollator, ManifestDataset, build_dataloaders_from_dir
 from .phishing_screenshots import (
     HF_SCREENSHOT_DATASET_ID,
     SCREENSHOT_CLASS_NAMES,
@@ -22,22 +23,12 @@ from .phishing_v2 import (
     load_phishing_v2_splits,
     subsample_records,
 )
-from .sms_spam import (
-    DEFAULT_PROMPT_TEMPLATE,
-    SMSSpamCollator,
-    SMSSpamDataset,
-    build_sms_spam_dataloaders,
-    compute_class_weights,
-    download_sms_spam,
-    get_label_token_ids,
-    load_sms_spam_records,
-    split_sms_spam,
-)
 
 __all__ = [
-    "DEFAULT_PROMPT_TEMPLATE",
     "HF_DATASET_ID",
     "HF_SCREENSHOT_DATASET_ID",
+    "ManifestCollator",
+    "ManifestDataset",
     "MultiClassCollator",
     "MultiClassTextDataset",
     "PHISHING_V2_CLASS_NAMES",
@@ -46,22 +37,15 @@ __all__ = [
     "PHISHING_V2_SHORT_NAMES",
     "SCREENSHOT_CLASS_NAMES",
     "SCREENSHOT_SHORT_NAMES",
-    "SMSSpamCollator",
-    "SMSSpamDataset",
+    "build_dataloaders_from_dir",
     "build_phishing_v2_dataloaders",
-    "build_sms_spam_dataloaders",
-    "compute_class_weights",
     "compute_multiclass_weights",
     "curate_metadata",
     "download_phishing_screenshots",
     "download_phishing_v2",
-    "download_sms_spam",
-    "get_label_token_ids",
     "get_multiclass_label_token_ids",
     "load_phishing_screenshot_splits",
     "load_phishing_v2_splits",
-    "load_sms_spam_records",
-    "split_sms_spam",
     "stratified_group_split",
     "subsample_records",
 ]

@@ -26,13 +26,12 @@ from sklearn.model_selection import train_test_split # type: ignore
 import torch # type: ignore
 import torch.nn as nn # type: ignore
 import torch.nn.functional as F # type: ignore
-from torch.utils.data import DataLoader, Dataset, Sampler, Subset, WeightedRandomSampler # type: ignore
+from torch.utils.data import DataLoader, Dataset, Sampler, Subset # type: ignore
 
 from data import (
+    ManifestDataset,
     MultiClassTextDataset,
-    SMSSpamDataset,
-    build_phishing_v2_dataloaders,
-    build_sms_spam_dataloaders,
+    build_dataloaders_from_dir,
 )
 from layers.misc import CayleyUnitaryAdapter
 from model import DEFAULT_CUA_LAYERS, QQwen3_5
@@ -93,7 +92,7 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         yield from batches
 
 
-def _dataset_prompt_lengths(dataset: SMSSpamDataset | MultiClassTextDataset | Subset) -> list[int]:
+def _dataset_prompt_lengths(dataset: MultiClassTextDataset | ManifestDataset | Subset) -> list[int]:
     if isinstance(dataset, Subset):
         base = dataset.dataset
         return [len(base.texts[i]) for i in dataset.indices]
@@ -121,10 +120,10 @@ def _wrap_bucketed_loader(
 
 
 def stratified_subset(
-    dataset: SMSSpamDataset,
+    dataset: MultiClassTextDataset,
     max_samples: int | None,
     seed: int,
-) -> SMSSpamDataset | Subset:
+) -> MultiClassTextDataset | Subset:
     if max_samples is None or max_samples >= len(dataset):
         return dataset
     indices = list(range(len(dataset)))
@@ -135,47 +134,6 @@ def stratified_subset(
         random_state=seed,
     )
     return Subset(dataset, chosen)
-
-
-def _maybe_subset_loader(
-    loader: DataLoader,
-    max_samples: int | None,
-    seed: int,
-    shuffle: bool,
-    balanced: bool = False,
-    class_weights: torch.Tensor | None = None,
-) -> DataLoader:
-    if max_samples is None or max_samples >= len(loader.dataset):
-        if balanced:
-            return loader
-        return _wrap_bucketed_loader(loader, shuffle=shuffle, seed=seed)
-
-    sub_ds = stratified_subset(loader.dataset, max_samples, seed)
-    generator = torch.Generator().manual_seed(seed)
-    if balanced and class_weights is not None:
-        base_labels = [loader.dataset.labels[i] for i in sub_ds.indices]
-        sample_weights = [class_weights[y].item() for y in base_labels]
-        sampler = WeightedRandomSampler(
-            weights=sample_weights,
-            num_samples=len(sub_ds),
-            replacement=True,
-            generator=generator,
-        )
-        return DataLoader(
-            sub_ds,
-            batch_size=loader.batch_size,
-            sampler=sampler,
-            collate_fn=loader.collate_fn,
-            num_workers=loader.num_workers,
-        )
-    sub_loader = DataLoader(
-        sub_ds,
-        batch_size=loader.batch_size,
-        shuffle=False,
-        collate_fn=loader.collate_fn,
-        num_workers=loader.num_workers,
-    )
-    return _wrap_bucketed_loader(sub_loader, shuffle=shuffle, seed=seed)
 
 
 def prepare_regular_trainable(
@@ -713,68 +671,35 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         trainable_desc = f"float32 RMSNorms ({len(trainable_names)} tensors)"
     print(f"Trainable: {trainable_count:,} params ({trainable_desc})", flush=True)
 
-    if args.dataset == "phishing_v2":
-        bundle = build_phishing_v2_dataloaders(
-            model.tokenizer,
-            batch_size=args.batch_size,
-            eval_batch_size=args.eval_batch_size,
-            max_length=args.max_length,
-            seed=args.seed,
-            max_train_samples=args.max_train_samples,
-            max_val_samples=args.max_eval_samples,
-            max_test_samples=args.max_eval_samples,
-            balanced_subset=args.balanced_subset,
-            balanced_sampling=args.balanced_sampling,
-            pad_to_power_of_two=not args.no_pow2_buckets,
-        )
-        train_loader = (
-            bundle["train"]
-            if args.balanced_sampling
-            else _wrap_bucketed_loader(bundle["train"], shuffle=True, seed=args.seed)
-        )
-        val_loader = _wrap_bucketed_loader(bundle["val"], shuffle=False, seed=args.seed)
-        test_loader = _wrap_bucketed_loader(bundle["test"], shuffle=False, seed=args.seed)
-    else:
-        bundle = build_sms_spam_dataloaders(
-            model.tokenizer,
-            batch_size=args.batch_size,
-            eval_batch_size=args.eval_batch_size,
-            max_length=args.max_length,
-            seed=args.seed,
-            balanced_sampling=args.balanced_sampling,
-            pad_to_power_of_two=not args.no_pow2_buckets,
-        )
-        train_loader = _maybe_subset_loader(
-            bundle["train"],
-            args.max_train_samples,
-            seed=args.seed,
-            shuffle=True,
-            balanced=args.balanced_sampling,
-            class_weights=bundle["class_weights"],
-        )
-        val_loader = _maybe_subset_loader(
-            bundle["val"],
-            args.max_eval_samples,
-            seed=args.seed,
-            shuffle=False,
-        )
-        test_loader = _maybe_subset_loader(
-            bundle["test"],
-            args.max_eval_samples,
-            seed=args.seed,
-            shuffle=False,
-        )
+    bundle = build_dataloaders_from_dir(
+        args.data_dir,
+        model.tokenizer,
+        batch_size=args.batch_size,
+        eval_batch_size=args.eval_batch_size,
+        max_length=args.max_length,
+        seed=args.seed,
+        max_train_samples=args.max_train_samples,
+        max_val_samples=args.max_eval_samples,
+        max_test_samples=args.max_eval_samples,
+        balanced_subset=args.balanced_subset,
+        balanced_sampling=args.balanced_sampling,
+        pad_to_power_of_two=not args.no_pow2_buckets,
+    )
+    train_loader = (
+        bundle["train"]
+        if args.balanced_sampling
+        else _wrap_bucketed_loader(bundle["train"], shuffle=True, seed=args.seed)
+    )
+    val_loader = _wrap_bucketed_loader(bundle["val"], shuffle=False, seed=args.seed)
+    test_loader = _wrap_bucketed_loader(bundle["test"], shuffle=False, seed=args.seed)
 
+    dataset_name: str = str(bundle["dataset"])
     label_token_ids: list[int] = list(bundle["label_token_ids"])
     class_names: list[str] = list(bundle["class_names"])
     short_class_names: list[str] = list(bundle["short_class_names"])
     num_classes: int = int(bundle["num_classes"])
     class_weights = bundle["class_weights"].to(model.device)
-    output_dir = (
-        args.output_dir
-        if args.output_dir is not None
-        else (Path("runs/phishing_v2") if args.dataset == "phishing_v2" else Path("runs/sms_spam"))
-    )
+    output_dir = args.output_dir if args.output_dir is not None else Path("runs") / dataset_name
 
     prefix_start_layer: int | None = None
     first_grad_layer = model.decoder.first_trainable_layer()
@@ -782,7 +707,7 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         prefix_start_layer = first_grad_layer
         cache_dir = output_dir / "prefix_cache"
         base_fp = {
-            "dataset": args.dataset,
+            "dataset": dataset_name,
             "start_layer": prefix_start_layer,
             "max_length": args.max_length,
             "seed": args.seed,
@@ -830,7 +755,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     num_batches = len(train_loader)
     steps_per_epoch = math.ceil(num_batches / args.grad_accum)
     print(
-        f"Data [{args.dataset}, {num_classes} classes]: train={len(train_loader.dataset)} "
+        f"Data [{dataset_name}, {num_classes} classes, modality={bundle.get('modality', 'text')}]: "
+        f"train={len(train_loader.dataset)} "
         f"({num_batches} batches, {steps_per_epoch} opt steps/ep)  "
         f"val={len(val_loader.dataset)}  test={len(test_loader.dataset)}  "
         f"label_token_ids={label_token_ids}  prefix_cache_layer={prefix_start_layer}",
@@ -1000,7 +926,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
         {
             "mode": mode,
             "run_name": run_name,
-            "dataset": args.dataset,
+            "dataset": dataset_name,
+            "data_dir": str(args.data_dir),
             "num_classes": num_classes,
             "class_names": class_names,
             "short_class_names": short_class_names,
@@ -1035,7 +962,8 @@ def train_one_run(mode: str, args: argparse.Namespace) -> dict[str, Any]:
     result: dict[str, Any] = {
         "mode": mode,
         "run_name": run_name,
-        "dataset": args.dataset,
+        "dataset": dataset_name,
+        "data_dir": str(args.data_dir),
         "num_classes": num_classes,
         "class_names": class_names,
         "short_class_names": short_class_names,
@@ -1162,7 +1090,10 @@ def parse_args() -> argparse.Namespace:
         description="Train & compare regular Qwen3.5 vs Qwen3.5 + in-block CUAs."
     )
     parser.add_argument(
-        "--dataset", choices=["sms_spam", "phishing_v2"], default="phishing_v2"
+        "--data-dir",
+        type=Path,
+        default=Path("data/raw/phishing_v2"),
+        help="Path to dataset directory (splits.json manifest or parquet/csv/jsonl splits).",
     )
     parser.add_argument("--mode", choices=["regular", "cua", "both"], default="both")
     parser.add_argument("--cua-layers", type=int, nargs="+", default=list(DEFAULT_CUA_LAYERS))
